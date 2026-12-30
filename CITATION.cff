@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use MaleoonCycles, please cite the version or commit you used and link to the repository."
+type: software
+title: "MaleoonCycles"
+authors:
+  - name: "Maleoon Cycles Contributors"
+version: "0.1.0-alpha.2"
+date-released: "2026-12-30"
+commit: "3ad9bf46a6fec746041dccca1288a937b743db9b"
+repository-code: "https://github.com/yanniqwe/MaleoonCycles"
+url: "https://github.com/yanniqwe/MaleoonCycles/releases/tag/v0.1.0-alpha.2"
+license-url: "https://github.com/yanniqwe/MaleoonCycles/blob/v0.1.0-alpha.2/device-preview/THIRD_PARTY.md"
+keywords:
+  - Blender
+  - Cycles
+  - HarmonyOS
+  - Maleoon
+  - Vulkan
+  - path tracing

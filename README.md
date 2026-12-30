@@ -1,6 +1,8 @@
 # Maleoon Cycles
 
-[简体中文](README.zh-CN.md) · [Build and reproduce](docs/BUILTIN.md) · [Origins and notices](THIRD_PARTY.md) · [Release checklist](docs/RELEASE.md)
+[简体中文](README.zh-CN.md) · [Attribution and citation](#attribution-and-citation) · [Technical milestones](docs/MILESTONES.md#english) · [Origins and notices](THIRD_PARTY.md) · [Build alpha.1](docs/BUILTIN.md) · [Release checklist](docs/RELEASE.md)
+
+**[v0.1.0-alpha.2 · HarmonyOS Blender device preview](device-preview/README.md)** On a MatePad Edge, we opened an editable .blend in HarmonyOS Blender 4.5.16, selected Maleoon GPU alone and pressed F12 to display the Render Result. [Measurements and limits](device-preview/docs/RESULTS.md) · [Build dependencies](device-preview/docs/BUILD.md)
 
 **v0.1.0-alpha.1 · Experimental source preview** for developers working on single-GPU rendering with Maleoon in Blender on HarmonyOS. On Windows you can build a verification extension and render supported scenes of your own using Vulkan. There is no installable HarmonyOS Blender package or on-device result for this built-in version.
 
@@ -10,7 +12,17 @@ This project contributes the restricted scene format and validation, Vulkan path
 
 Blender, Cycles, the HarmonyOS port, Vulkan and the drivers belong to their respective upstream projects. The patches use Cycles interfaces and include upstream source fragments. We claim no invention of BVHs, ray intersection methods or path tracing. This is an independent project without endorsement from Huawei, the Blender Foundation or Khronos. New project material uses [GPL-3.0-or-later](LICENSE). Upstream portions retain [their attribution and terms](THIRD_PARTY.md).
 
-## Start with the built-in device
+## Attribution and citation
+
+We welcome contributions and reuse. If your project, paper, article or product uses our code or draws on our device integration, implementation techniques or experimental results, please credit [MaleoonCycles](https://github.com/yanniqwe/MaleoonCycles) and link to this repository in your documentation, acknowledgments or references. Identify the work you drew on and describe your own contributions separately.
+
+When redistributing original or modified code, follow the [licenses applicable to each file](THIRD_PARTY.md). Retain copyright, license and attribution notices and identify changes as required. This citation request adds no license conditions.
+
+Please adapt this example to the version or commit you used, or see [CITATION.cff](CITATION.cff).
+
+> Maleoon Cycles Contributors (2026). *[MaleoonCycles](https://github.com/yanniqwe/MaleoonCycles)* ([v0.1.0-alpha.2](https://github.com/yanniqwe/MaleoonCycles/releases/tag/v0.1.0-alpha.2)).
+
+## Built-in device experiment in alpha.1
 
 **Experimental built-in device branch.** See the [integration guide and evidence](docs/BUILTIN.md). The generator registers a local Maleoon device in a separate Blender source tree. The ARM64 Cycles cores for the 4.5.12 HarmonyOS fork and upstream 5.1.2 cross-linked successfully. Blender integration reached a relocatable link. The complete HarmonyOS application has yet to be linked, installed or tested. A separate Windows verification extension exercises both selection paths. Low-sample images show noise and fail strict stock CPU comparison.
 

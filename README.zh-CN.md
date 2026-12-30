@@ -1,6 +1,8 @@
 # Maleoon Cycles
 
-[English](README.md) · [构建与复现](docs/BUILTIN.md) · [原创范围与第三方声明](THIRD_PARTY.md) · [发布清单](docs/RELEASE.md)
+[English](README.md) · [署名与引用](#署名与引用) · [技术里程碑](docs/MILESTONES.md#中文) · [原创范围与第三方声明](THIRD_PARTY.md) · [alpha.1 构建](docs/BUILTIN.md) · [发布清单](docs/RELEASE.md)
+
+**[v0.1.0-alpha.2 · 鸿蒙 Blender 实机预览](device-preview/README.zh-CN.md)**　在 MatePad Edge 上用鸿蒙 Blender 4.5.16 打开可编辑的 .blend，单选 Maleoon GPU 并按 F12，已在界面中看到渲染结果。[实测范围与误差](device-preview/docs/RESULTS.md) · [构建依赖](device-preview/docs/BUILD.md)
 
 **v0.1.0-alpha.1 · 实验性源码预览**　面向希望在鸿蒙 Blender 中单独选择 Maleoon GPU 的开发者。当前可在 Windows 上编译验证扩展，用自己的受支持场景测试 Vulkan 渲染。仓库不提供可安装的鸿蒙 Blender，也没有本版内置设备的平板实测结果。
 
@@ -10,7 +12,17 @@
 
 Blender、Cycles、鸿蒙移植、Vulkan 和硬件驱动归各自上游。补丁使用了 Cycles 的接口和部分源码片段。BVH、射线求交、路径追踪等已有方法不在原创声明范围内。本项目独立维护，未获华为、Blender 基金会或 Khronos 官方背书。项目新增内容采用 [GPL-3.0-or-later](LICENSE)，上游片段保留[原有署名与许可](THIRD_PARTY.md)。
 
-## 从内置设备开始
+## 署名与引用
+
+欢迎使用、研究和改进 MaleoonCycles。如果你的项目、论文、文章或产品使用了本项目的代码，或借鉴了设备接入方案、实现思路或实验结果，请在文档、致谢或参考文献中注明 [MaleoonCycles](https://github.com/yanniqwe/MaleoonCycles) 并附上仓库链接。请说明参考了哪些工作，区分已有成果和自己的新增贡献。
+
+分发原版或修改版代码时，请遵守[各文件适用的许可证](THIRD_PARTY.md)，按要求保留版权、许可和署名声明，并注明修改。上述引用请求不增加额外的许可条件。
+
+引用示例如下，请按实际使用的版本或提交调整。也可使用 [CITATION.cff](CITATION.cff)。
+
+> Maleoon Cycles Contributors (2026). *[MaleoonCycles](https://github.com/yanniqwe/MaleoonCycles)* ([v0.1.0-alpha.2](https://github.com/yanniqwe/MaleoonCycles/releases/tag/v0.1.0-alpha.2)).
+
+## alpha.1 内置设备实验
 
 **鸿蒙 Blender 内置设备开发分支**　见[源码接入、复现和验收表](docs/BUILTIN.md)。本分支可在独立的 Blender 源码副本中注册 Maleoon，提供本机单 GPU 渲染入口。已在开发机交叉编译鸿蒙分支 4.5.12 和上游 5.1.2 的 ARM64 Cycles 核心，完成 Blender 接口的可重定位链接。完整鸿蒙 Blender 应用尚未链接、安装或在平板验收。Windows 便携版可用独立测试扩展重现两种设备选择方式。低采样图有明显噪声，严格 CPU 对照未通过。
 

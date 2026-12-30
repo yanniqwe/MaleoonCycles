@@ -1,6 +1,6 @@
 # Maleoon Cycles for HarmonyOS Blender
 
-[简体中文](README.zh-CN.md) · [Build](docs/BUILD.md) · [Measurements](docs/RESULTS.md) · [Origins](THIRD_PARTY.md)
+[简体中文](README.zh-CN.md) · [Build](docs/BUILD.md) · [Measurements](docs/RESULTS.md) · [Origins](THIRD_PARTY.md) · [Attribution and citation](#attribution-and-citation) · [Technical milestones](../docs/MILESTONES.md#english)
 
 On a physical MatePad Edge, we opened an editable .blend in HarmonyOS Blender 4.5.16, selected **Cycles → Device → Maleoon GPU**, pressed F12 and saw the Render Result window. The normal launch test used UI input through the platform debugger, with no temporary acceptance script in Blender.
 
@@ -27,3 +27,13 @@ blender -b --factory-startup --disable-autoexec --python-exit-code 7 -P tests/ar
 ```
 
 Use stock Blender 4.5.16. The generated `scene/Arcade.blend` starts on CPU and has no external assets. Open it in a compatible test host, select **Maleoon GPU** in Render Properties and press F12. At 96 × 64 pixels the result window can be small. Save a full-float RGBA OpenEXR for the [stock CPU check](docs/BUILD.md).
+
+## Attribution and citation
+
+We welcome contributions and reuse. If your project, paper, article or product uses our code or draws on our device integration, implementation techniques or experimental results, please credit [MaleoonCycles](https://github.com/yanniqwe/MaleoonCycles) and link to this repository in your documentation, acknowledgments or references. Identify the work you drew on and describe your own contributions separately.
+
+When redistributing original or modified code, follow the [licenses applicable to each file](THIRD_PARTY.md). Retain copyright, license and attribution notices and identify changes as required. This citation request adds no license conditions.
+
+Please adapt this example to the version or commit you used, or see [CITATION.cff](../CITATION.cff).
+
+> Maleoon Cycles Contributors (2026). *[MaleoonCycles](https://github.com/yanniqwe/MaleoonCycles)* ([v0.1.0-alpha.2](https://github.com/yanniqwe/MaleoonCycles/releases/tag/v0.1.0-alpha.2)).

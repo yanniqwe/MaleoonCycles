@@ -1,6 +1,6 @@
 # Maleoon Cycles · 鸿蒙 Blender 开发者预览
 
-[English](README.md) · [构建说明](docs/BUILD.md) · [实机验收](docs/RESULTS.md) · [贡献范围与第三方](THIRD_PARTY.md)
+[English](README.md) · [构建说明](docs/BUILD.md) · [实机验收](docs/RESULTS.md) · [贡献范围与第三方](THIRD_PARTY.md) · [署名与引用](#署名与引用) · [技术里程碑](../docs/MILESTONES.md#中文)
 
 在 MatePad Edge 的鸿蒙 Blender 4.5.16 图形界面中，已实测 **打开可编辑的 .blend → Cycles → Device → Maleoon GPU → F12 → Render Result**。正常启动的验证轮次没有加载一次性测试脚本。通过鸿蒙调试输入实际操作界面，设备选择从 CPU 改为 Maleoon GPU。
 
@@ -25,3 +25,13 @@ blender -b --factory-startup --disable-autoexec --python-exit-code 7 -P tests/ar
 ```
 
 使用 Blender 4.5.16。生成的 `scene/Arcade.blend` 默认选择 CPU，不需要外部模型或贴图。在具备配套运行库的测试宿主中打开它，使用渲染属性中的 **Maleoon GPU**，按 F12。设备窗口可能很小，因为工程只有 96 × 64 像素。使用 32 位浮点 RGBA OpenEXR 保存结果，按[构建说明](docs/BUILD.md)与官方 CPU 对照。
+
+## 署名与引用
+
+欢迎使用、研究和改进 MaleoonCycles。如果你的项目、论文、文章或产品使用了本项目的代码，或借鉴了设备接入方案、实现思路或实验结果，请在文档、致谢或参考文献中注明 [MaleoonCycles](https://github.com/yanniqwe/MaleoonCycles) 并附上仓库链接。请说明参考了哪些工作，区分已有成果和自己的新增贡献。
+
+分发原版或修改版代码时，请遵守[各文件适用的许可证](THIRD_PARTY.md)，按要求保留版权、许可和署名声明，并注明修改。上述引用请求不增加额外的许可条件。
+
+引用示例如下，请按实际使用的版本或提交调整。也可使用 [CITATION.cff](../CITATION.cff)。
+
+> Maleoon Cycles Contributors (2026). *[MaleoonCycles](https://github.com/yanniqwe/MaleoonCycles)* ([v0.1.0-alpha.2](https://github.com/yanniqwe/MaleoonCycles/releases/tag/v0.1.0-alpha.2)).

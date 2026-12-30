@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Check staged blobs only. Review the diff and history separately."""
+from hashlib import sha256
 from pathlib import Path
 import re
 import subprocess
@@ -71,6 +72,36 @@ bridge/host.py
 cycles/host_overlay.py
 cycles/mc_work.cpp
 tests/switch.py
+CITATION.cff
+docs/MILESTONES.md
+device-preview/LICENSE
+device-preview/LICENSES/Apache-2.0.txt
+device-preview/README.md
+device-preview/README.zh-CN.md
+device-preview/THIRD_PARTY.md
+device-preview/docs/BUILD.md
+device-preview/docs/BUILD_INPUTS.json
+device-preview/docs/RESULTS.md
+device-preview/ohos/addon/bootstrap.py
+device-preview/ohos/addon/mc_export.py
+device-preview/ohos/addon/mc_session.py
+device-preview/ohos/addon/mc_transport.py
+device-preview/ohos/build/compile.py
+device-preview/ohos/build/headers.py
+device-preview/ohos/build/link.py
+device-preview/ohos/build/overlay.py
+device-preview/ohos/build/registry.py
+device-preview/ohos/build/source-hashes.json
+device-preview/ohos/build/stage.py
+device-preview/ohos/build_module.py
+device-preview/ohos/device/dispatch.cpp
+device-preview/ohos/device/extension.cpp
+device-preview/ohos/device/session_maleoon.h
+device-preview/ohos/shader/compile_shaders.py
+device-preview/ohos/shader/stages.comp
+device-preview/tests/arcade.py
+device-preview/tests/compare.py
+device-preview/tests/test_guards.py
 """.split())
 
 PATTERNS = {
@@ -80,6 +111,19 @@ PATTERNS = {
     "network address": r"\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}",
     "contact": r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}",
     "opaque data": r"[A-Za-z0-9+/=_-]{100,}",
+}
+
+
+# Reviewed alpha.2 files. A byte change restores the normal check.
+# The build version resembles an IP address, and matrix multiplication
+# resembles an email address. Scan the large text shader in full.
+REVIEWED = {
+    ("device-preview/docs/BUILD.md", "network address", 33):
+        "7b090361e5a3f4467f41bfcd91e11308da8ded8f990352a2b3fd300532b94e4a",
+    ("device-preview/ohos/addon/mc_export.py", "contact", 506):
+        "d2465f57f2c1ead6b8b84e58b6e813e0baa214eedbfbed36eeef4613b5f90d9f",
+    ("device-preview/ohos/shader/stages.comp", "size", 141152):
+        "61ff64a220b3599242ebe93ea4928190181dbd6e3114d24a48caa59be99174d1",
 }
 
 
@@ -101,12 +145,14 @@ def main():
     issues = []
     for name, oid in staged.items():
         content = git("cat-file", "blob", oid)
-        if len(content) > 100000 or b"\0" in content or not content:
+        digest = sha256(content).hexdigest()
+        large = len(content) > 100000 and REVIEWED.get((name, "size", len(content))) != digest
+        if large or b"\0" in content or not content:
             issues.append((name, "file size or binary"))
             continue
         for lineno, line in enumerate(content.decode("utf-8").splitlines(), 1):
             for label, pattern in PATTERNS.items():
-                if re.search(pattern, line):
+                if re.search(pattern, line) and REVIEWED.get((name, label, lineno)) != digest:
                     issues.append((name, lineno, label))
     if issues:
         raise SystemExit(str(issues))
