@@ -1,0 +1,10 @@
+{
+  "archives": {
+    "blender-4.5.12.tar.xz": "9cb86825c95e4f0a33bfd41eb574426f2f69aa6c310497e289fdb54cc6482f1b",
+    "upstream-ohos.tar.gz": "07ccb887bab3ef4aa2e3dab69e3f256e6e3fc78f157bb943416544f88e2f08ac",
+    "blender-4.5.16.tar.xz": "dbc0d1d99cf6618974f33f0df19065c847451abbedcc704895cfc7a1c85c331d"
+  },
+  "port_count": 383,
+  "conflicts": [],
+  "overlap": []
+}

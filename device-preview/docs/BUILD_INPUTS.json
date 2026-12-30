@@ -1,0 +1,43 @@
+{
+  "windows_build_tools": {
+    "shaderc.dll": "5a80d9db9d15d739862f9bcc56de7ceda0991e79dca7963e9cbc715269b64c42",
+    "SPIRV-Tools-shared.dll": "6f17a7ef245192802a4cbf3555c51e8dc962147d8108b917dec60c07e569816b"
+  },
+  "shader_slots": {
+    "0": "0cce6b487a52b6bdea8aaec4c5c950c6b56660c2b09b11b98ed776f09072862b",
+    "1": "f9c956070c2e15735c9e0ed56deedfdc6d854bbb3727f1962a0348c4aa6f6311",
+    "2": "ac21ca1a4a71c249c6408daf87791edf7a7b2731fb68db56e7b7e58fad60e635",
+    "3": "7fb52d8592bfb58a5c407c076269518592ea176e5b7522e2fab476578009522a",
+    "4": "970db05b7dada6b5403ce5bbf640a463c71258b8e04be35f22c2b02c247f2a0f",
+    "5": "e0ad86511d257f0a7d70f3c3672d8e1919195f794ae649be28da3160163db249",
+    "6": "bbf7f5211aa80da4cd783763c2fe24ad9d96067cbb79c7822a45b9e502198ad7",
+    "7": "0d78bd70f5dac1bb7c520a001ce2b56d42670f15b309ecb5e03c5149a34dec07",
+    "8": "baa64b75c1dc3b7bc0f7eac02f1e599a74c3c45c660ba884559a6f253d89105d",
+    "9": "c2cd592ce14a8ef83e3c472d8965db487cd80bdb44d89f709414ce91a88c34f1",
+    "10": "1ec7cf55b7d3cd60636926ced94aa52bf4dcdcb9e09abd15d3f744fbfaf0a4b6",
+    "11": "59d5d9a6a8da6acc1c1a98840d676969f9211a5d587b6214b1f3295ea4084e10",
+    "12": "3d9bdbdee017096bf34a3c8decbfd54754cd179569d4e122da0a29ef6307112c",
+    "13": "046fc6bd1b63c9c31c7513c881aa960e0a37f51e2337fe42297ffc0018d78e4d"
+  },
+  "unstripped_module": "a8a9f775aaf485c96a6bf5ffe3809a73295e76e27d16f0b5c2553179f0df93a5",
+  "link_dependencies": [
+    "libblender.so",
+    "libpython3.11.so.1.0",
+    "libcxOpenImageIO.so",
+    "libcxOpenImageIO_Util.so",
+    "libcxOpenColorIO.so",
+    "libcxtbb.so",
+    "libcxpugixml.so",
+    "libcxzstd.so",
+    "libcxfmt.so",
+    "libcxImath-3_2.so",
+    "libcxjpeg.so",
+    "libcxz.so",
+    "libcxOpenEXR.so",
+    "libvulkan.so",
+    "libc++_shared.so",
+    "libc.so"
+  ],
+  "runtime_dependency": "libstandalone51.so (xml_cycles51)",
+  "runtime_included": false
+}

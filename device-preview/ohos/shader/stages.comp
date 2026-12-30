@@ -1,0 +1,2832 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Cycles 5.1.2 and Blender Foundation contributors. Specialized for two validated KG inputs.
+#ifndef KG_STAGE
+#define KG_STAGE 0
+#endif
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer KGData {uint src[];};
+#define DK
+#define NO
+#define U uint
+struct V{float x,y,z;};
+struct Q{float x,y,z,w;};
+struct Mat{V x,y,z,t;};
+struct Ray{V p;float time;V d;float tmin,tmax,T,dP,dD;};
+struct Arena{bool sceneValid,transmission;int pitch,area,first,coord,pattern,lightTable,motion;U rng;};
+struct Hit{int prim,obj,type;float t,u,v;int hit;};
+struct Probe{V p,d,inv;};
+struct Shade{V p,n,ng;int shader,offset,back;};
+struct Attributes{V base;float rough;V n;float metal,ior,alpha,sheen;int shader;float coat,coatR,mixW;V cn,emit,trans,tn,tangent;float anis;};
+struct Differentials{V dx,dy,lp,lx,ly;Mat inv;};
+struct Stack{int dummy;};
+struct Lobe{int type;float sw;V color;};
+struct Layers{Lobe items[6];int coat;V nc,tn;float ca;V emit;int count;V n,ns,nh;float alpha,ay,A,B,energy;V ax,bx;int metal,dielectric;};
+struct SplitF { float hi,lo; };
+struct Scatter{V wo,localWo,H;int valid;};
+struct Transport{float pdf,rough;V color,weight;};
+struct Step{float f[12];};
+struct Pair{float hi,lo;};
+struct Lamp{int id,object,shader;V p,n,d,strength;float selection,pdf,fac,t;};
+struct State {
+    float result[12];
+    Ray r; Hit h; Shade sd; Attributes z; Layers layersOut;
+    Ray shadowRay; V flux, direct, rgb, previousN;
+    float survival, minpdf, pdf;
+    int depth, limit, scatterClass, selfObj, selfPrim, pending;
+    U rng;
+    int stack[64];float nodes[32];
+};
+struct PathRow {State item;float reserved[52];};
+
+
+
+
+
+
+layout(std430,set=0,binding=1) buffer KGPaths {PathRow pathData[];};
+#define QSTATE pathData[gl_GlobalInvocationID.x].item
+DK float kg(Arena a,int i){return uintBitsToFloat(src[80+i]);}
+DK float cam(Arena a,int i){return i==68?1.f:kg(a,68+i-(i>=244?4:i>68?1:0));}
+DK U bits(float x){return floatBitsToUint(x);}
+DK float asf(U x){return uintBitsToFloat(x);}
+// Word 15 is zero in the validated 16-word camera prefix. Use an integer
+// operation after each rounded product to block contraction and reassociation.
+DK float rn(float x){return asf(bits(x)^src[15]);}
+DK float mul(float x,float y){precise float rounded=x*y;return rn(rounded);}
+DK float root(float x){
+    if(!(x>0.0))return 0.0;
+    uint u=bits(x),e=(u>>23)+127u,b=u&0x7fffffu,odd=e&1u;
+    if((u>>23)==0u||e>=382u)return sqrt(x);
+    uint m=(b|0x800000u)<<odd;
+    uint q=uint(sqrt(float(m)*8388608.));
+    for(int k=0;k<5;k++){
+        int z=int((m<<23)-q*q);
+        if(z>int(q))q++;else if(z<=-int(q))q--;else return asf((((e>>1)-1u)<<23)+q);
+    }
+    return sqrt(x);
+}
+DK float quotient(float x,float y){
+    if(!(x>0.0&&y>0.0))return 0.0;
+    uint a=bits(x),b=bits(y),e=127u+(a>>23)-(b>>23);
+    uint r=(a&0x7fffffu)|0x800000u,d=(b&0x7fffffu)|0x800000u;
+    if(r<d){r<<=1;e--;}
+    if(e==0u||e>=255u||(a>>23)==0u||(b>>23)==0u)return x/y;
+    uint q=uint((float(r)*8388608.)/float(d));
+    for(int k=0;k<6;k++){
+        int z=int((r<<23)-q*d)*2;
+        if(z>int(d)||(z==int(d)&&(q&1u)!=0u))q++;
+        else if(z< -int(d)||(z== -int(d)&&(q&1u)!=0u))q--;
+        else return asf(((e-1u)<<23)+q);
+    }
+    return x/y;
+}
+DK V add(V a,V b){return V(a.x+b.x,a.y+b.y,a.z+b.z);}
+DK V sub(V a,V b){return V(a.x-b.x,a.y-b.y,a.z-b.z);}
+DK V scale(V a,float t){return V(mul(a.x,t),mul(a.y,t),mul(a.z,t));}
+DK float kg_dot(V a,V b){return rn(rn(mul(a.x,b.x)+mul(a.y,b.y))+mul(a.z,b.z));}
+DK float dot4(Q a,Q b){return rn(rn(mul(a.x,b.x)+mul(a.y,b.y))+rn(mul(a.z,b.z)+mul(a.w,b.w)));}
+DK float component(float value,float denom){
+    U b=bits(value);return asf((b&0x80000000u)|bits(quotient(asf(b&0x7fffffffu),denom)));
+}
+NO V divide3(V v,float d){return V(component(v.x,d),component(v.y,d),component(v.z,d));}
+// Diagnostic switches only. 1 motion quaternion, 2 normalize, 4 safe_normalize,
+// 8 safe_normalize_fallback. Camera rays always use the desktop variant.
+#ifndef DUO_NORM_MASK
+#define DUO_NORM_MASK 15
+#endif
+// Camera-only compatibility with the desktop Cycles 5.1.2 x86 base ISA.
+// 10 fraction bits and exponent parity identify the initial inverse root.
+// Keep every operation ordered. The pre-existing root & quotient are correctly
+// rounded at all bucket midpoints. No host LUT or ray buffer is required.
+NO float cameraInvLength51(float x){
+    if(!(x>0.f))return 0.f;
+    U b=bits(x),e=(b>>23)-1u;
+    float mid=asf(((127u+(e&1u))<<23)+(b&0x007fe000u)+0x1000u);
+    float seed=mul(float(int(rn(quotient(8192.f,root(mid))+.5f))),.0001220703125f);
+    float t=asf(bits(seed)+(63u<<23)-((e>>1)<<23));
+    float u=rn(mul(mul(x,t),t)-3.f);
+    return mul(mul(t,-.5f),u);
+}
+#if (DUO_NORM_MASK & 2)
+DK V norm(V v){return scale(v,cameraInvLength51(kg_dot(v,v)));}
+#else
+DK V norm(V v){return divide3(v,root(kg_dot(v,v)));}
+#endif
+DK float zyx(V r,V v){return rn(mul(r.x,v.x)+rn(mul(r.y,v.y)+mul(r.z,v.z)));}
+DK float zyx_point(V r,V v,float t){return rn(mul(r.x,v.x)+rn(mul(r.y,v.y)+rn(mul(r.z,v.z)+t)));}
+DK V dir(Mat m,V v){return V(zyx(m.x,v),zyx(m.y,v),zyx(m.z,v));}
+DK V kg_point(Mat m,V v){return V(zyx_point(m.x,v,m.t.x),zyx_point(m.y,v,m.t.y),zyx_point(m.z,v,m.t.z));}
+// util/hash.h, kernel/kg_sample/{util,pattern,tabulated_sobol}.h
+DK U rev(U n){
+    n=((n&0x55555555u)<<1)|((n>>1)&0x55555555u);
+    n=((n&0x33333333u)<<2)|((n>>2)&0x33333333u);
+    n=((n&0x0f0f0f0fu)<<4)|((n>>4)&0x0f0f0f0fu);
+    n=((n&0x00ff00ffu)<<8)|((n>>8)&0x00ff00ffu);
+    return (n<<16)|(n>>16);
+}
+DK U random_pixel(U x,U y,U seed){
+    U qx=1103515245u*((x>>1)^y),qy=1103515245u*((y>>1)^x);
+    return (1103515245u*(qx^(qy>>3)))^seed;
+}
+DK U shuffle256(U i,U seed){
+    i=(i&255u)^seed;i*=0xe170893du;i^=seed>>16;i^=(i&255u)>>4;
+    i^=seed>>8;i*=0x0929eb3fu;i^=seed>>23;i^=(i&255u)>>1;
+    i*=1u|(seed>>27);i*=0x6935fa69u;i*=0x74dcb303u;i^=(i&255u)>>2;
+    i*=0x9e501cc3u;i^=(i&255u)>>2;i*=0xc860a3dfu;i&=255u;
+    return i^(i>>5);
+}
+DK int sobol(U kg_sample,U dim,U pixel){
+    U seed=(dim^61u)^pixel;seed+=seed<<3;seed^=seed>>4;seed*=0x27d4eb2du;
+    U n=rev(kg_sample);n^=n*0x3d20adeau;n+=seed;n*=(seed>>16)|1u;
+    n^=n*0x05526c56u;n^=n*0x53a22864u;
+    return int(((shuffle256(dim,pixel)<<8)|(rev(n)&255u))<<2);
+}
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from kernel/sample/{pattern,sobol_burley,util}.h and util/hash.h.
+// Use the sequence length, bit mask and seed written by the live integrator.
+DK U expand427(U x){
+    x&=65535u;x=(x^(x<<8))&0x00ff00ffu;
+    x=(x^(x<<4))&0x0f0f0f0fu;x=(x^(x<<2))&0x33333333u;
+    return (x^(x<<1))&0x55555555u;
+}
+DK U pixel427(U x,U y,U seed,U mode427){
+    if(mode427<=1u)return random_pixel(x,y,seed);
+    U n=rev((expand427(x)<<1)|expand427(y));
+    n^=n*0x3d20adeau;
+    n^=(n>>1)&(n<<1)&0x55555555u;
+    n+=seed;n*=(seed>>16)|1u;
+    n^=(n>>1)&(n<<1)&0x55555555u;
+    n^=n*0x05526c56u;n^=n*0x53a22864u;
+    return rev(n);
+}
+DK U hp427(U i){
+    i^=i>>16;i*=0x21f0aaadu;i^=i>>15;i*=0xd35a2d97u;
+    return (i^(i>>15))^0xe6fe3bebu;
+}
+DK U owen427(U n,U seed){
+    n^=n*0x3d20adeau;n+=seed;n*=(seed>>16)|1u;
+    n^=n*0x05526c56u;n^=n*0x53a22864u;return n;
+}
+DK U second427(U x){
+    // Row 1 of the Burley direction table is the binary Pascal transform.
+    x^=(x&0xaaaaaaaau)>>1;x^=(x&0xccccccccu)>>2;
+    x^=(x&0xf0f0f0f0u)>>4;x^=(x&0xff00ff00u)>>8;
+    return x^(x>>16);
+}
+DK U third427(U x){
+    // XOR selected direction numbers without a dynamically indexed array.
+    U v=0u;
+    v^=(0u-((x>>0)&1u))&0x00000001u;
+    v^=(0u-((x>>1)&1u))&0x00000003u;
+    v^=(0u-((x>>2)&1u))&0x00000006u;
+    v^=(0u-((x>>3)&1u))&0x00000009u;
+    v^=(0u-((x>>4)&1u))&0x00000017u;
+    v^=(0u-((x>>5)&1u))&0x0000003au;
+    v^=(0u-((x>>6)&1u))&0x00000071u;
+    v^=(0u-((x>>7)&1u))&0x000000a3u;
+    v^=(0u-((x>>8)&1u))&0x00000116u;
+    v^=(0u-((x>>9)&1u))&0x00000339u;
+    v^=(0u-((x>>10)&1u))&0x00000677u;
+    v^=(0u-((x>>11)&1u))&0x000009aau;
+    v^=(0u-((x>>12)&1u))&0x00001601u;
+    v^=(0u-((x>>13)&1u))&0x00003903u;
+    v^=(0u-((x>>14)&1u))&0x00007706u;
+    v^=(0u-((x>>15)&1u))&0x0000aa09u;
+    v^=(0u-((x>>16)&1u))&0x00010117u;
+    v^=(0u-((x>>17)&1u))&0x0003033au;
+    v^=(0u-((x>>18)&1u))&0x00060671u;
+    v^=(0u-((x>>19)&1u))&0x000909a3u;
+    v^=(0u-((x>>20)&1u))&0x00171616u;
+    v^=(0u-((x>>21)&1u))&0x003a3939u;
+    v^=(0u-((x>>22)&1u))&0x00717777u;
+    v^=(0u-((x>>23)&1u))&0x00a3aaaau;
+    v^=(0u-((x>>24)&1u))&0x01170001u;
+    v^=(0u-((x>>25)&1u))&0x033a0003u;
+    v^=(0u-((x>>26)&1u))&0x06710006u;
+    v^=(0u-((x>>27)&1u))&0x09a30009u;
+    v^=(0u-((x>>28)&1u))&0x16160017u;
+    v^=(0u-((x>>29)&1u))&0x3939003au;
+    v^=(0u-((x>>30)&1u))&0x77770071u;
+    v^=(0u-((x>>31)&1u))&0xaaaa00a3u;
+    return v;
+}
+DK float unit427(U r,U scramble){
+    return mul(float(rev(owen427(r,scramble))),1.f/4294967808.f);
+}
+DK bool valid427(Arena a){
+    U mode427=bits(kg(a,548));
+    if(mode427==1u)return bits(kg(a,550))==256u&&bits(kg(a,51))==262144u;
+    U n=bits(kg(a,552));
+    return (mode427==0u||mode427==2u||mode427==3u)&&bits(kg(a,51))==0u&&
+           n<=256u&&(n>0u||mode427==3u);
+}
+NO V sequence427(Arena a,U sm,U dim,int components){
+    V r;r.x=0.f;r.y=0.f;r.z=0.f;
+    U mode427=bits(kg(a,548)),pixel=a.rng;
+    if(mode427==1u){
+        int pos=a.pattern+sobol(sm,dim,pixel);
+        r.x=kg(a,pos);if(components>1)r.y=kg(a,pos+1);if(components>2)r.z=kg(a,pos+2);
+        return r;
+    }
+    U seed=0u,mask427=0xffffffffu,index427=sm;
+    if(mode427==0u){seed=pixel;mask427=bits(kg(a,551));}
+    else if(mode427==3u&&sm==0u){seed=0x0cd0519fu;index427=pixel;}
+    else index427=(sm-(mode427==3u?1u:0u))+pixel*bits(kg(a,552));
+    seed^=hp427(dim);
+    U shuffle427=components==1?0xbff95bfeu:(components==2?0xf8ade99au:0xcaa726acu);
+    U base427=rev(owen427(rev(index427),seed^shuffle427)&mask427);
+    if(components==1)r.x=unit427(base427,seed^0x635c77bdu);
+    else if(components==2){
+        r.x=unit427(base427,seed^0xe0aaaf76u);
+        r.y=unit427(second427(base427),seed^0x94964d4eu);
+    }else{
+        r.x=unit427(base427,seed^0x9e78e391u);
+        r.y=unit427(second427(base427),seed^0x67c33241u);
+        r.z=unit427(third427(base427),seed^0x78c395c5u);
+    }
+    return r;
+}
+DK float blend(float x,float y,float t){return mul(1.f-t,x)+mul(t,y);}
+DK float lookup(Arena a,int base,int last,float u){
+    float v=mul(u,float(last));int lo=int(v);if(lo>=last)return kg(a,base+last);
+    float t=v-float(lo);return blend(kg(a,base+lo),kg(a,base+lo+1),t);
+}
+DK Q interp4(Arena a,int base,float t){
+    return Q(blend(kg(a,base),kg(a,base+16),t),blend(kg(a,base+1),kg(a,base+17),t),
+            blend(kg(a,base+2),kg(a,base+18),t),blend(kg(a,base+3),kg(a,base+19),t));
+}
+// Both verified cameras use the costheta>0.9995 path of quat_interpolate.
+DK V cameraUnit51(V a){return scale(a,cameraInvLength51(kg_dot(a,a)));}
+DK V cameraProject51(V a,float w){return scale(a,quotient(1.f,w));}
+NO Mat motion_at(Arena a,float time,int start){
+    int j=time>=.5f?1:0,base=start+j*16;float t=2.f*time-float(j);
+    Q q=interp4(a,base,t),u=interp4(a,base+4,t),v=interp4(a,base+8,t),w=interp4(a,base+12,t);
+    float inv=((DUO_NORM_MASK & 1)!=0||start==a.motion)?cameraInvLength51(dot4(q,q)):quotient(1.f,root(dot4(q,q)));
+    float h=1.4142135623730951f;
+    float s=mul(h,mul(q.w,inv)),x=mul(h,mul(q.x,inv)),y=mul(h,mul(q.y,inv)),z=mul(h,mul(q.z,inv));
+    V rx=V(1.f-mul(y,y)-mul(z,z),mul(x,y)-mul(s,z),mul(s,y)+mul(x,z));
+    V ry=V(mul(s,z)+mul(x,y),1.f-mul(x,x)-mul(z,z),mul(y,z)-mul(s,x));
+    V rz=V(mul(x,z)-mul(s,y),mul(s,x)+mul(y,z),1.f-mul(x,x)-mul(y,y));
+    V cx=V(u.w,v.z,w.y),cy=V(v.x,v.w,w.z),cz=V(v.y,w.x,w.w);
+    return Mat(V(kg_dot(rx,cx),kg_dot(rx,cy),kg_dot(rx,cz)),V(kg_dot(ry,cx),kg_dot(ry,cy),kg_dot(ry,cz)),
+            V(kg_dot(rz,cx),kg_dot(rz,cy),kg_dot(rz,cz)),V(u.x,u.y,u.z));
+}
+// Eight blades at rotation=0. Single-kg_precision sin/cos of corner*2*(float(pi)/8).
+DK V rotate8(int j){
+    if(j==0)return V(1.f,0.f,0.f);
+    if(j==1)return V(.7071067690849304f,.7071067690849304f,0.f);
+    if(j==2)return V(-4.371138828673793e-8f,1.f,0.f);
+    if(j==3)return V(-.7071067690849304f,.7071067690849304f,0.f);
+    if(j==4)return V(-1.f,-8.742277657347586e-8f,0.f);
+    if(j==5)return V(-.7071066498756409f,-.70710688829422f,0.f);
+    if(j==6)return V(1.1924880638503055e-8f,-1.f,0.f);
+    return V(.7071070075035095f,-.7071065306663513f,0.f);
+}
+DK float abs32(float a){return asf(bits(a)&0x7fffffffu);}
+DK float ratio(float a,float b){
+    U kg_sign=(bits(a)^bits(b))&0x80000000u;
+    return asf(kg_sign|bits(quotient(abs32(a),abs32(b))));
+}
+NO V direction(float a){
+    // Bounded angle, quadrant reduction, Horner series on [-pi/4,pi/4].
+    int q=int(a*(2.f/3.141592653589793f)+(a<0.f?-.5f:.5f));
+    float x=(a-float(q)*1.570796251296997f)-float(q)*7.549789415861596e-8f;
+    float z=x*x;
+    float s=x*(1.f+z*(-1.f/6.f+z*(1.f/120.f+z*(-1.f/5040.f+z*(1.f/362880.f-z/39916800.f)))));
+    float c=1.f+z*(-.5f+z*(1.f/24.f+z*(-1.f/720.f+z*(1.f/40320.f-z/3628800.f))));
+    if((q&3)==1)return V(-s,c,0.f);
+    if((q&3)==2)return V(-c,-s,0.f);
+    if((q&3)==3)return V(s,-c,0.f);
+    return V(c,s,0.f);
+}
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation contributors
+// Cycles regular_polygon_sample / sample_uniform_disk. Input is the same
+// tabulated Sobol pair as the stock perspective kernel, not pixel jitter.
+DK SplitF renorm2(float a,float b){float s=rn(a+b);return SplitF(s,rn(b-rn(s-a)));}
+DK SplitF sum2F(SplitF a,SplitF b){
+    float s=rn(a.hi+b.hi),z=rn(s-a.hi),e=rn(rn(a.hi-rn(s-z))+rn(b.hi-z));
+    return renorm2(s,rn(e+rn(a.lo+b.lo)));
+}
+DK float first12(float x){float t=mul(x,4097.f);return rn(t-rn(t-x));}
+DK SplitF prod2F(SplitF x,SplitF y){
+    float p=mul(x.hi,y.hi),u=first12(x.hi),v=first12(y.hi),l=rn(x.hi-u),m=rn(y.hi-v);
+    float e=rn(rn(rn(rn(mul(u,v)-p)+mul(l,v))+mul(u,m))+mul(l,m));
+    return renorm2(p,rn(e+rn(mul(x.lo,y.hi)+mul(y.lo,x.hi))));
+}
+
+// The aperture orientation can span multiple quadrants. Reduce in two
+// binary32 words before evaluating sin and cos so that distant intersections
+// do not move across thin geometry. This code runs on the selected device.
+NO V apertureDirection91(float a){
+    int q=int(a*.63661977236758134f+(a<0.f?-.5f:.5f));
+    SplitF x=sum2F(SplitF(a,0.f),prod2F(SplitF(float(q),0.f),SplitF(-1.57079637050628662e+00f,4.37113882867379289e-08f)));
+    SplitF z=prod2F(x,x);
+    SplitF c=SplitF(-1.14707453605089604e-11f,-2.37220768923123805e-19f);
+    c=sum2F(SplitF(2.08767558795841524e-09f,1.10828398092043424e-16f),prod2F(c,z));
+    c=sum2F(SplitF(-2.75573199814971304e-07f,7.57511220905119492e-15f),prod2F(c,z));
+    c=sum2F(SplitF(2.48015876422869042e-05f,-3.40699609366681977e-13f),prod2F(c,z));
+    c=sum2F(SplitF(-1.38888892251998186e-03f,3.36310944371032150e-11f),prod2F(c,z));
+    c=sum2F(SplitF(4.16666679084300995e-02f,-1.24176346982807218e-09f),prod2F(c,z));
+    c=sum2F(SplitF(-5.00000000000000000e-01f,0.00000000000000000e+00f),prod2F(c,z));
+    c=sum2F(SplitF(1.00000000000000000e+00f,0.00000000000000000e+00f),prod2F(c,z));
+    SplitF b=SplitF(-7.64716360981271270e-13f,-1.22007104711782877e-20f);
+    b=sum2F(SplitF(1.60590443720742826e-10f,-5.35252651156272563e-18f),prod2F(b,z));
+    b=sum2F(SplitF(-2.50521079436794025e-08f,-4.41762304464836646e-16f),prod2F(b,z));
+    b=sum2F(SplitF(2.75573188446287531e-06f,3.79357122429722915e-14f),prod2F(b,z));
+    b=sum2F(SplitF(-1.98412701138295233e-04f,2.72559687493345582e-12f),prod2F(b,z));
+    b=sum2F(SplitF(8.33333376795053482e-03f,-4.34617203337595015e-10f),prod2F(b,z));
+    b=sum2F(SplitF(-1.66666671633720398e-01f,4.96705387931228870e-09f),prod2F(b,z));
+    b=sum2F(SplitF(1.00000000000000000e+00f,0.00000000000000000e+00f),prod2F(b,z));
+    float t=prod2F(x,b).hi;
+    if((q&3)==1)return V(-t,c.hi,0.f);
+    if((q&3)==2)return V(-c.hi,-t,0.f);
+    if((q&3)==3)return V(t,-c.hi,0.f);
+    return V(c.hi,t,0.f);
+}
+DK V lens(Arena a,float u,float v){
+    float blades=cam(a,3),rot=cam(a,4),size=cam(a,2),stretch=cam(a,75);
+    float x,y;
+    if(blades==0.f){
+        float ca=mul(2.f,u)-1.f,cb=mul(2.f,v)-1.f;
+        if(ca==0.f&&cb==0.f)return V(0.f,0.f,0.f);
+        float radius,phi;
+        if(mul(ca,ca)>mul(cb,cb)){
+            radius=ca;phi=mul(.7853981633974483f,ratio(cb,ca));
+        }else{
+            radius=cb;phi=1.5707963267948966f-mul(.7853981633974483f,ratio(ca,cb));
+        }
+        V w=apertureDirection91(phi);
+        x=mul(radius,w.x);y=mul(radius,w.y);
+    }else{
+        float k=mul(blades,u);int j=int(k);float r=root(k-float(j));
+        float left=1.f-r,right=mul(v,r);
+        float px,py;
+        V c;
+        if(blades==8.f&&rot==0.f&&j<8){
+            px=mul(left+right,.9238795042037964f);
+            py=mul(left-right,.3826834559440613f);
+            c=rotate8(j);
+        }else{
+            float angle=quotient(3.141592653589793f,blades);
+            V corner=apertureDirection91(angle);
+            px=mul(left+right,corner.x);py=mul(left-right,corner.y);
+            c=apertureDirection91(rot+mul(2.f*float(j),angle));
+        }
+        x=mul(c.x,px)-mul(c.y,py);
+        y=mul(c.y,px)+mul(c.x,py);
+    }
+    return V(mul(mul(x,stretch),size),mul(y,size),0.f);
+}
+DK float proj(Arena a,int k,float x,float y){
+    return (mul(cam(a,k),x)+mul(cam(a,k+1),y))+cam(a,k+3);
+}
+DK V vector3(Arena a,int k){return V(cam(a,k),cam(a,k+1),cam(a,k+2));}
+DK float cnCameraZ(V camera){return cameraUnit51(camera).z;}
+NO Ray ray(inout Arena a,int index,int kg_sample){
+    int pixelIndex=a.first+(a.coord==2?index:a.pitch*(index/32)+(index%32));
+    // The transport is fixed width. Never trace a nonexistent pixel outside the raster.
+    if(pixelIndex>=a.area)pixelIndex=a.area-1;
+    U y=U(pixelIndex)/U(a.pitch),x=U(pixelIndex)-y*U(a.pitch);
+    a.rng=pixel427(x,y,bits(kg(a,544)),bits(kg(a,548)));
+    float u=.5f,v=.5f;
+    if(kg_sample!=0){V filter427=sequence427(a,U(kg_sample),0u,2);u=filter427.x;v=filter427.y;}
+    int kg_filter=a.lightTable+int(bits(kg(a,316)));
+    float px=float(int(x))+lookup(a,kg_filter,1023,u),py=float(int(y))+lookup(a,kg_filter,1023,v);
+    bool moving=bits(cam(a,7))!=0u;
+    V p;p.x=0.f;p.y=0.f;p.z=0.f;
+    float time=.5f;
+    if(moving||cam(a,2)>0.f){
+        V t427=sequence427(a,U(kg_sample),1u,3);
+        if(moving)time=lookup(a,a.lightTable+int(bits(cam(a,244))),255,t427.x);
+        if(cam(a,2)>0.f)p=lens(a,t427.y,t427.z);
+    }
+    V camera=cameraProject51(V(proj(a,44,px,py),proj(a,48,px,py),proj(a,52,px,py)),proj(a,56,px,py));
+    if(bits(cam(a,8))!=0u){
+        int startK=time<.5f?185:201;
+        V motion=cameraProject51(V(proj(a,startK,px,py),proj(a,startK+4,px,py),proj(a,startK+8,px,py)),proj(a,startK+12,px,py));
+        if(time<.5f)camera=add(motion,scale(sub(camera,motion),time*2.f));
+        else camera=add(camera,scale(sub(motion,camera),(time-.5f)*2.f));
+    }
+    Mat m;
+    if(moving)m=motion_at(a,time,a.motion);
+    else{
+        m.x=vector3(a,32);m.y=vector3(a,36);m.z=vector3(a,40);
+        m.t.x=cam(a,35);m.t.y=cam(a,39);m.t.z=cam(a,43);
+    }
+    // Adapted from Cycles camera_sample_orthographic, Blender Foundation, Apache-2.0.
+    if(bits(cam(a,0))==1u){
+        V forward;forward.x=0.f;forward.y=0.f;forward.z=1.f;
+        V startPos;
+        if(cam(a,2)>0.f){
+            forward=cameraUnit51(sub(scale(forward,cam(a,5)),p));
+            startPos=add(add(camera,p),scale(forward,quotient(cam(a,69),forward.z)));
+        }else startPos=add(camera,scale(forward,cam(a,69)));
+        V worldP=kg_point(m,startPos),worldD=cameraUnit51(dir(m,forward));
+        // Blender 5.1.2 uses camera.dx for both orthographic position differentials.
+        V axisDx=vector3(a,60);
+        float dp183=root(kg_dot(axisDx,axisDx));
+        return Ray(worldP,time,worldD,0.f,cam(a,70),1.f,dp183,0.f);
+    }
+    V d=cam(a,2)>0.f?cameraUnit51(sub(scale(camera,quotient(cam(a,5),camera.z)),p)):camera;
+    V origin=kg_point(m,p),direction=cameraUnit51(dir(m,d));
+    V c=dir(m,camera),cn=cameraUnit51(c);
+    V dx=sub(cameraUnit51(add(c,vector3(a,60))),cn),dy=sub(cameraUnit51(add(c,vector3(a,64))),cn);
+    float dd=mul(mul(.5f,root(kg_dot(dx,dx))+root(kg_dot(dy,dy))),cam(a,68));
+    float inv=quotient(1.f,cnCameraZ(camera)),nearclip=mul(cam(a,69),inv);
+    return Ray(add(origin,scale(direction,nearclip)),time,direction,0.f,mul(cam(a,70),inv),1.f,mul(nearclip,dd),dd);
+}
+// Port of Cycles BVH2 traversal, motion, SSE ordering and Pluecker triangles.
+// SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+// SPDX-FileCopyrightText: 2009-2012 Intel Corporation
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+
+
+DK float mn(float a,float b){return a<b?a:b;}
+DK float mx(float a,float b){return a>b?a:b;}
+DK V over(V v,float d){return V(ratio(v.x,d),ratio(v.y,d),ratio(v.z,d));}
+DK V kg_cross(V a,V b){return V(mul(a.y,b.z)-mul(a.z,b.y),mul(a.z,b.x)-mul(a.x,b.z),mul(a.x,b.y)-mul(a.y,b.x));}
+DK int idx(Arena a,int k,int i){int at=k==11?int(src[27]):k==22?int(src[38]):k==4?int(src[20]):k==15?int(src[31]):k==3?int(src[19]):k==5?int(src[21]):k==6?int(src[22]):k==41?int(src[56]):k==42?int(src[57]):k==36?int(src[50]):k==37?int(src[51]):k==32?int(src[46]):0;return int(src[80+at+i]);}
+DK V fetch(Arena a,int off){return V(kg(a,off),kg(a,off+1),kg(a,off+2));}
+// Compensate a*b-c for binary32 inputs, where c is already rounded.
+// Split, product tail and TwoSum; no hardware FMA or double required.
+DK float invHigh51(float x){float t=mul(x,4097.f);return rn(t-rn(t-x));}
+DK float invDiff51(float a,float b,float c){
+    float p=mul(a,b),ah=invHigh51(a),bh=invHigh51(b);
+    float al=rn(a-ah),bl=rn(b-bh);
+    float lo=rn(rn(rn(rn(mul(ah,bh)-p)+mul(al,bh))+mul(ah,bl))+mul(al,bl));
+    float s=rn(p-c),v=rn(s-p);
+    float err=rn(rn(p-rn(s-v))-rn(c+v));
+    return rn(s+rn(lo+err));
+}
+DK V inverseCross51(V a,V b){
+    return V(invDiff51(a.y,b.z,mul(a.z,b.y)),invDiff51(a.z,b.x,mul(a.x,b.z)),invDiff51(a.x,b.y,mul(a.y,b.x)));
+}
+DK Mat kg_inverse(Mat m){
+    V x=V(m.x.x,m.y.x,m.z.x),y=V(m.x.y,m.y.y,m.z.y),z=V(m.x.z,m.y.z,m.z.z);
+    float det=kg_dot(x,inverseCross51(y,z));
+    if(det==0.f){x.x+=1.e-8f;y.y+=1.e-8f;z.z+=1.e-8f;det=kg_dot(x,kg_cross(y,z));if(det==0.f)det=3.402823466e38f;}
+    float invDet=ratio(1.f,det);V u=scale(inverseCross51(y,z),invDet),v=scale(inverseCross51(z,x),invDet),w=scale(inverseCross51(x,y),invDet);
+    return Mat(u,v,w,V(-kg_dot(u,m.t),-kg_dot(v,m.t),-kg_dot(w,m.t)));
+}
+DK float clampD(float x){return x<0.f?mn(x,-1.e-18f):mx(x,1.e-18f);}
+DK Probe probe(V p,V d){
+    V v=V(clampD(d.x),clampD(d.y),clampD(d.z));
+    return Probe(p,v,V(ratio(1.f,v.x),ratio(1.f,v.y),ratio(1.f,v.z)));
+}
+NO Probe instance(Arena a,Ray r,int obj){
+    int k=int(src[24])+obj*60;Mat m;
+    if((idx(a,11,obj)&2)!=0){
+        int base=int(src[26])+int(bits(kg(a,k+41)))*16;
+        m=kg_inverse(motion_at(a,r.time,base));
+    }else{
+        m=Mat(fetch(a,k+12),fetch(a,k+16),fetch(a,k+20),V(kg(a,k+15),kg(a,k+19),kg(a,k+23)));
+    }
+    return probe(kg_point(m,r.p),dir(m,r.d));
+}
+DK float bound(float lo,float hi,float origin,float inv,inout float nearT,inout float farT){
+    float x=(lo-origin)*inv,y=(hi-origin)*inv;
+    nearT=mx(nearT,mn(x,y));farT=mn(farT,mx(x,y));return nearT;
+}
+DK bool box(Arena a,int k,Probe p,float low,float high,inout float dist){
+    if(((bits(kg(a,k))&1u)==0u))return false;
+    bound(kg(a,k+4),kg(a,k+6),p.p.x,p.inv.x,low,high);
+    if(high<low)return false;
+    bound(kg(a,k+8),kg(a,k+10),p.p.y,p.inv.y,low,high);
+    if(high<low)return false;
+    bound(kg(a,k+12),kg(a,k+14),p.p.z,p.inv.z,low,high);
+    dist=low;return high>=low;
+}
+DK V vertex(Arena a,int base,int kg_step,float weight){
+    V p=fetch(a,base);
+    if(kg_step==0)return p;
+    V q=fetch(a,base+kg_step);return add(scale(p,1.f-weight),scale(q,weight));
+}
+// CPU-compatible starting value for RCPSS. Exact arithmetic for the 11-bit
+// bucket midpoint and rounded 13-bit fraction, followed by one non-fused kg_step.
+DK float triangle_rcp(float x){
+    U n=bits(x),e=(n>>23)&255u;
+    if(e<1u||e>252u)return 0.f;
+    U denom=4097u+2u*((n>>12)&2047u);
+    U q=(33554432u+(denom>>1))/denom;
+    float r=asf((n&0x80000000u)|((253u-e)<<23)|((q-4096u)<<11));
+    return mul(r,rn(2.f-mul(r,x)));
+}
+// The validated captures have one motion kg_step on either side. Resolve the actual map ids.
+NO int motionAttr(Arena a,int k,int key){
+    int at=int(bits(kg(a,k+40))),count=int(bits(kg(a,30)));
+    for(int i=0;i<48&&at>=0&&at<count;i++){
+        int id=idx(a,22,4*at);if(id==key)return idx(a,22,4*at+2);
+        if(id==0){if((idx(a,22,4*at+3)&255)==0)break;at=idx(a,22,4*at+2);}else at+=2;
+    }
+    return -2147483647;
+}
+DK void vertexRange(Arena a,int k,int type,float time,inout int base,inout int delta,inout float t){
+    base=int(src[32]);delta=0;t=0.f;if(type!=65)return;
+    int off=motionAttr(a,k,14);if(off==-2147483647){base=-1;return;}
+    int m=int(src[41])+3*off;
+    if(time<.5f){delta=base-m;base=m;t=2.f*time;}else{delta=m+3*int(bits(kg(a,k+38)))-base;t=2.f*time-1.f;}
+}
+DK bool primitive(Arena a,Probe p,float low,float time,int address,int obj,int type,inout Hit hit){
+    int id=idx(a,4,address),ok=int(src[24])+obj*60;
+    int base,kg_step;float t;vertexRange(a,ok,type,time,base,kg_step,t);if(base<0)return false;
+    int vi=id*3;
+    V a0=sub(vertex(a,base+3*idx(a,15,vi),kg_step,t),p.p);
+    V a1=sub(vertex(a,base+3*idx(a,15,vi+1),kg_step,t),p.p);
+    V a2=sub(vertex(a,base+3*idx(a,15,vi+2),kg_step,t),p.p);
+    V e0=sub(a2,a0),e1=sub(a0,a1),e2=sub(a1,a2);
+    float u=zyx(kg_cross(e0,add(a2,a0)),p.d),v=zyx(kg_cross(e1,add(a0,a1)),p.d),w=zyx(kg_cross(e2,add(a1,a2)),p.d);
+    float sum=(u+v)+w,eps=mul(1.1920928955078125e-7f,abs32(sum));
+    if(mn(u,mn(v,w)) < -eps && mx(u,mx(v,w)) > eps)return false;
+    V ng=scale(kg_cross(e1,e0),2.f);float den=kg_dot(ng,p.d);if(den==0.f)return false;
+    float dist=ratio(kg_dot(a0,ng),den);if(!(dist>=low&&dist<=hit.t))return false;
+    if(((idx(a,3,address)&1)==0))return false;
+    float inv=abs32(sum)<1.e-18f?0.f:triangle_rcp(sum);
+    hit=Hit(id,obj,type,dist,mn(mul(u,inv),1.f),mn(mul(v,inv),1.f),1);return true;
+}
+NO Hit walkScene(Arena a,Ray r,int selfObj,int selfPrim,bool anyHit){
+    int depth=0,stop=-1,obj=-1,addr=int(bits(kg(a,412)));
+    Probe world=probe(r.p,r.d),p=world;
+    Hit hit=Hit(-1,-1,0,r.tmax,0.f,0.f,0),error=Hit(-2,-2,0,0.f,0.f,0.f,-1);
+    for(int steps=0;steps<131072;steps++){
+        if(addr>=0){
+            int k=int(src[16])+4*addr;float left=0.f,right=0.f;
+            bool l=box(a,k,p,r.tmin,hit.t,left),h=box(a,k+1,p,r.tmin,hit.t,right);
+            if(l||h){int nearIndex=h&&(!l||right<left)?1:0;
+                if(l&&h){if(depth==64)return error;QSTATE.stack[depth++]=int(bits(kg(a,k+3-nearIndex)));}
+                addr=int(bits(kg(a,k+2+nearIndex)));continue;}
+        }else{
+            int k=int(src[17])+4*(~addr),first=int(bits(kg(a,k)));
+            if(first<0){
+                if(obj>=0)return error;
+                obj=idx(a,5,~first);stop=depth;p=instance(a,r,obj);addr=idx(a,6,obj);continue;
+            }
+            int end=int(bits(kg(a,k+1))),type=int(bits(kg(a,k+3))&255u);
+            if((type!=1&&type!=65)||end<=first||end-first>8)return error;
+            for(int j=first;j<end;j++){
+                int owner=obj<0?idx(a,5,j):obj;
+                if(selfObj==owner&&selfPrim==idx(a,4,j))continue;
+                if(primitive(a,p,r.tmin,r.time,j,owner,type,hit)&&anyHit)return hit;
+            }
+        }
+        if(depth==stop){obj=-1;stop=-1;p=world;}
+        if(depth==0){if(hit.hit==0)hit.t=0.f;return hit;}
+        addr=QSTATE.stack[--depth];
+    }
+    return error;
+}
+
+// SPDX-License-Identifier: Apache-2.0
+// Cycles 5.3.1 triangle_shader_setup, motion_triangle_shader_setup,
+// attribute_data_interpolate_normals and packed_normal_decode_simd, adapted for Ascend C.
+
+DK Mat kg_matrix(Arena a,int k){
+    return Mat(fetch(a,k),fetch(a,k+4),fetch(a,k+8),V(kg(a,k+3),kg(a,k+7),kg(a,k+11)));
+}
+DK V transposed(Mat m,V v){
+    V x=V(m.x.x,m.y.x,m.z.x),y=V(m.x.y,m.y.y,m.z.y),z=V(m.x.z,m.y.z,m.z.z);
+    return norm(V(kg_dot(v,x),kg_dot(v,y),kg_dot(v,z)));
+}
+#if (DUO_NORM_MASK & 4)
+DK V safe(V n){float d=kg_dot(n,n);return d>0.f?scale(n,cameraInvLength51(d)):n;}
+#else
+DK V safe(V n){float d=root(kg_dot(n,n));return d>0.f?scale(n,quotient(1.f,d)):n;}
+#endif
+NO V kg_packed(Arena a,int index){
+    U n=bits(kg(a,int(src[44])+index));float s=2.f/65535.f;
+    float x=mul(float(int(n&65535u)),s)-1.f,y=mul(float(int(n>>16)),s)-1.f;
+    float z=(1.f-abs32(x))-abs32(y),t=mx(-z,0.f);
+    return safe(V(x+(x>0.f?-t:t),y+(y>0.f?-t:t),z));
+}
+DK V readNormal(Arena a,int index,int kg_step,float weight){
+    V n=kg_packed(a,index);if(kg_step==0)return n;
+    V b=kg_packed(a,index+kg_step);return norm(add(scale(n,1.f-weight),scale(b,weight)));
+}
+NO Shade setup(Arena a,Ray r,Hit h){
+    V zero=V(0.f,0.f,0.f);if(h.hit!=1)return Shade(zero,zero,zero,-1,-1,-1);
+    int obj=h.obj,pr=h.prim,k=int(src[24])+60*obj,flags=idx(a,11,obj);
+    U shader=bits(kg(a,int(src[30])+pr));int index=int(shader&0x003fffffu);
+    int jump=idx(a,41,4*index+1);
+    int tri=3*pr,i0=idx(a,15,tri),i1=idx(a,15,tri+1),i2=idx(a,15,tri+2);
+    int nv=int(bits(kg(a,k+38))),v0,stride;float weight;vertexRange(a,k,h.type,r.time,v0,stride,weight);
+    if(v0<0)return Shade(zero,zero,zero,-6,-6,-6);
+    V p0=vertex(a,v0+3*i0,stride,weight),p1=vertex(a,v0+3*i1,stride,weight),p2=vertex(a,v0+3*i2,stride,weight);
+    V e1=sub(p1,p0),e2=sub(p2,p0);
+    V p=add(add(p0,scale(e1,h.u)),scale(e2,h.v));
+    V ng=norm((flags&12)==12?kg_cross(e2,e1):kg_cross(e1,e2)),n=ng;
+    if((shader&0x80000000u)!=0u){
+        bool corner=(flags&4096)!=0;int pitch=corner?3*int(bits(kg(a,k+39))):nv;
+        int off=int(bits(kg(a,k+42))),delta=0;
+        if(h.type==65){int m=motionAttr(a,k,corner?16:15);if(m==-2147483647)return Shade(zero,zero,zero,-7,-7,-7);
+            if(r.time<.5f){delta=off-m;off=m;}else delta=m+pitch-off;}
+        if(corner){i0=tri;i1=tri+1;i2=tri+2;}
+        int size=int(bits(kg(a,8+28)));
+        if(off+i0<0||off+i1<0||off+i2<0||off+i0>=size||off+i1>=size||off+i2>=size)return Shade(zero,zero,zero,-2,-2,-2);
+
+        if(off+i0+delta<0||off+i1+delta<0||off+i2+delta<0||off+i0+delta>=size||off+i1+delta>=size||off+i2+delta>=size)return Shade(zero,zero,zero,-3,-3,-3);
+        V a0=readNormal(a,off+i0,delta,weight),a1=readNormal(a,off+i1,delta,weight),a2=readNormal(a,off+i2,delta,weight);
+        n=safe(add(add(scale(a0,(1.f-h.u)-h.v),scale(a1,h.u)),scale(a2,h.v)));
+        if(n.x==0.f&&n.y==0.f&&n.z==0.f)n=ng;
+    }
+    if((flags&4)==0){
+        Mat world,inv;
+        if((flags&2)!=0){int base=int(src[26])+16*int(bits(kg(a,k+41)));world=motion_at(a,r.time,base);inv=kg_inverse(world);}
+        else{world=kg_matrix(a,k);inv=kg_matrix(a,k+12);}
+        p=kg_point(world,p);n=transposed(inv,n);ng=transposed(inv,ng);
+    }
+    bool back=kg_dot(ng,r.d)>0.f;
+    if(back){n=scale(n,-1.f);ng=scale(ng,-1.f);}
+    return Shade(p,n,ng,index,jump,back?1:0);
+}
+
+// SPDX-License-Identifier: Apache-2.0
+// Based on Cycles 5.3.1 procedural texture nodes and the verified duo_rounded port.
+#define rot(x,k) (((x)<<(k))|((x)>>(32-(k))))
+#define final(a, b, c) \
+  { \
+    c ^= b; \
+    c -= rot(b, 14); \
+    a ^= c; \
+    a -= rot(c, 11); \
+    b ^= a; \
+    b -= rot(a, 25); \
+    c ^= b; \
+    c -= rot(b, 16); \
+    a ^= c; \
+    a -= rot(c, 4); \
+    b ^= a; \
+    b -= rot(a, 14); \
+    c ^= b; \
+    c -= rot(b, 24); \
+  } \
+  
+
+DK U hash_uint3(int kx, int ky, int kz)
+{
+  U a;
+  U b;
+  U c;
+  a = b = c = 0xdeadbeefu + (3u << 2u) + 13u;
+
+  c += U(kz);
+  b += U(ky);
+  a += U(kx);
+  final(a, b, c);
+
+  return c;
+}
+
+// Cycles 5.1.2 util/hash.h. The 4D gradient uses the first mix before adding W.
+DK U lattice326(int dimension,int ix,int iy,int iz,int iw){
+    U a=0xdeadbeefu+U(dimension)*4u+13u,b=a,c=a;
+    a+=U(ix);
+    if(dimension>1)b+=U(iy);
+    if(dimension==4){
+        c+=U(iz);
+        a-=c; a^=rot(c,4); c+=b;
+        b-=a; b^=rot(a,6); a+=c;
+        c-=b; c^=rot(b,8); b+=a;
+        a-=c; a^=rot(c,16); c+=b;
+        b-=a; b^=rot(a,19); a+=c;
+        c-=b; c^=rot(b,4); b+=a;
+        a+=U(iw);
+    }
+    final(a,b,c);
+    return c;
+}
+#undef final
+#undef rot
+// SPDX-License-Identifier: Apache-2.0
+// Blender Cycles kernel/svm/math_util.h. Work on finite scalar inputs.
+// Drop fractional bits directly, without undefined float-to-int conversions.
+DK float trunc280(float a){
+    U v=bits(a),e=(v>>23u)&255u;
+    if(e>=150u)return a;
+    if(e<127u)return asf(v&0x80000000u);
+    return asf(v&(0xffffffffu<<(150u-e)));
+}
+DK float floor280(float a){
+    U u=bits(a),mag=u&0x7fffffffu;
+    if(mag<0x3f800000u)return mag==0u?a:((u>>31u)!=0u?-1.f:0.f);
+    float t=trunc280(a);return t>a?t-1.f:t;
+}
+// Some mobile and desktop shaders flush subnormals on arithmetic.
+// Keep the tiny angular values in integer units of 2^-149, with one
+// round-to-nearest-even from the exact product of two 24-bit significands.
+DK float angle280(float a,U factor){
+    U u=bits(a),e=(u>>23u)&255u;
+    if((factor==0x3c8efa35u&&e>=7u)||(factor==0x42652ee0u&&e>0u))return mul(a,asf(factor));
+    U m=(u&0x7fffffu)|(e>0u?0x800000u:0u),n=0x800000u|(factor&0x7fffffu);
+    U p=(m&4095u)*(n&4095u);
+    U mid=(m>>12u)*(n&4095u)+(n>>12u)*(m&4095u)+(p>>12u);
+    U hi=((m>>12u)*(n>>12u)+(mid>>12u))>>8u;
+    U lo=m*n,k=151u-(e>0u?e:1u)-(factor>>23u);
+    U q=(hi<<(32u-k))|(lo>>k),baseExp=0u;
+    for(int j=0;j<6;j++){
+        if(q<0x1000000u)break;
+        q>>=1u;k++;baseExp+=0x800000u;
+    }
+    U tail=lo&((1u<<k)-1u),midpoint=1u<<(k-1u);
+    if(tail>midpoint||(tail==midpoint&&(q&1u)!=0u))q++;
+    return asf((u&0x80000000u)|(baseExp+q));
+}
+DK float scalar280(U kind,float a,float b,float c){
+    U u=bits(a),mag=u&0x7fffffffu;
+    if(kind==14u)return floor280(a+0.5f);
+    if(kind==20u)return floor280(a);
+    if(kind==21u){
+        if(mag<0x3f800000u)return mag==0u?a:((u>>31u)!=0u?asf(0x80000000u):1.f);
+        float t=trunc280(a);return t<a?t+1.f:t;
+    }
+    if(kind==22u){
+        if(mag<0x800000u)return mag==0u?0.f:((u>>31u)!=0u?1.f:a);
+        return a-floor280(a);
+    }
+    if(kind==25u)return float(int(mag!=0u)-2*int(u>0x80000000u));
+    if(kind==27u)return angle280(a,0x3c8efa35u);
+    if(kind==28u)return angle280(a,0x42652ee0u);
+    if(kind==32u)return trunc280(a);
+    return (a==b||abs32(a-b)<=mx(c,asf(0x34000000u)))?1.f:0.f;
+}
+
+DK float scalar_floor(float v){int i=int(v);return float(i)-((float(i)>v)?1.0f:0.0f);}
+DK float reduce_noise(float v){return v-float(int(v/100000.0f))*100000.0f+(abs32(v)>=1e6f?0.5f:0.0f);}
+DK float interp(float a,float b,float t){return a+mul(t,b-a);}
+DK float fade(float t)
+{
+  float a=mul(t,6.f)-15.f;float b=mul(t,a)+10.f;return mul(mul(t,t),mul(t,b));
+}
+DK float negate_if(float val, int condition)
+{
+  return (condition!=0) ? -val : val;
+}
+DK float tri_mix(float v0,
+                         float v1,
+                         float v2,
+                         float v3,
+                         float v4,
+                         float v5,
+                         float v6,
+                         float v7,
+                         float x,
+                         float y,
+                         float z)
+{
+  // Cycles SSE tri_mix: x, y, z. Reassociation changes procedural bump normals.
+  float x0=interp(v0,v1,x), x1=interp(v2,v3,x), x2=interp(v4,v5,x), x3=interp(v6,v7,x);
+  return interp(interp(x0,x1,y),interp(x2,x3,y),z);
+}
+DK float grad3(U hash, float x, float y, float z)
+{
+  int h = int(hash & 15u);
+  float u = h < 8 ? x : y;
+  float vt = ((h == 12) || (h == 14)) ? x : z;
+  float v = h < 4 ? y : vt;
+  return negate_if(u, h & 1) + negate_if(v, h & 2);
+}
+NO float perlin_3d(float x, float y, float z)
+{
+  int X;
+  int Y;
+  int Z;
+
+  float fx = x-scalar_floor(x); X=int(scalar_floor(x));
+  float fy = y-scalar_floor(y); Y=int(scalar_floor(y));
+  float fz = z-scalar_floor(z); Z=int(scalar_floor(z));
+
+  float u = fade(fx);
+  float v = fade(fy);
+  float w = fade(fz);
+
+  float r = tri_mix(grad3(hash_uint3(X, Y, Z), fx, fy, fz),
+                    grad3(hash_uint3(X + 1, Y, Z), fx - 1.0f, fy, fz),
+                    grad3(hash_uint3(X, Y + 1, Z), fx, fy - 1.0f, fz),
+                    grad3(hash_uint3(X + 1, Y + 1, Z), fx - 1.0f, fy - 1.0f, fz),
+                    grad3(hash_uint3(X, Y, Z + 1), fx, fy, fz - 1.0f),
+                    grad3(hash_uint3(X + 1, Y, Z + 1), fx - 1.0f, fy, fz - 1.0f),
+                    grad3(hash_uint3(X, Y + 1, Z + 1), fx, fy - 1.0f, fz - 1.0f),
+                    grad3(hash_uint3(X + 1, Y + 1, Z + 1), fx - 1.0f, fy - 1.0f, fz - 1.0f),
+                    u,
+                    v,
+                    w);
+  return r;
+}
+DK float noise_scale3(float result)
+{
+  return 0.9820f * result;
+}
+
+DK float snoise_3d(V p){
+  return noise_scale3(perlin_3d(reduce_noise(p.x),reduce_noise(p.y),reduce_noise(p.z)));
+}
+NO float noise_fbm(
+    V p, float detail, float roughness, float lacunarity, bool kg_normalize)
+{
+  float fscale = 1.0f;
+  float amp = 1.0f;
+  float maxamp = 0.0f;
+  float sum = 0.0f;
+
+  for (int i = 0; i <= int(detail); i++) {
+    float t = snoise_3d(scale(p,fscale));
+    sum += mul(t,amp);
+    maxamp += amp;
+    amp *= roughness;
+    fscale *= lacunarity;
+  }
+  float rmd = detail - scalar_floor(detail);
+  if (rmd != 0.0f) {
+    float t = snoise_3d(scale(p,fscale));
+    float sum2 = sum + mul(t,amp);
+    return kg_normalize ? interp(ratio(0.5f*sum,maxamp) + 0.5f, ratio(0.5f*sum2,maxamp+amp) + 0.5f, rmd) :
+                       interp(sum, sum2, rmd);
+  }
+  return kg_normalize ? ratio(0.5f*sum,maxamp) + 0.5f : sum;
+}
+
+
+// SPDX-License-Identifier: Apache-2.0
+// Blender Foundation 2011-2026. Derived from 5.3.1 kernel/svm, geom and util/differential.h.
+// Specialized for the original, validated KG material programs. Stop at Principled inputs.
+
+
+DK V solve(V e,V g,V d,V n){
+    float x=abs32(n.x),y=abs32(n.y),z=abs32(n.z);V u=e,v=g;
+    if(z<x||z<y){if(y<x||y<z){u.x=u.y;v.x=v.y;d.x=d.y;}u.y=u.z;v.y=v.z;d.y=d.z;}
+    float det=mul(u.x,v.y)-mul(v.x,u.y);if(det!=0.f)det=ratio(1.f,det);
+    float du=mul(mul(d.x,v.y)-mul(d.y,v.x),det),dv=mul(mul(d.y,u.x)-mul(d.x,u.y),det);
+    return add(scale(e,du),scale(g,dv));
+}
+NO Differentials differential(Arena a,Ray r,Hit h,Shade s){
+    V ng=s.ng;
+    V e=(ng.x!=ng.y||ng.x!=ng.z)?V(ng.z-ng.y,ng.x-ng.z,ng.y-ng.x):V(ng.z-ng.y,ng.x+ng.z,-ng.y-ng.x);
+    e=norm(e);float radius=r.dP+mul(h.t,r.dD);V dx=scale(e,radius),dy=scale(kg_cross(ng,e),radius);
+    int k=int(src[24])+h.obj*60,flags=idx(a,11,h.obj),tri=h.prim*3;
+    Mat world,inv;if((flags&2)!=0){world=motion_at(a,r.time,int(src[26])+int(bits(kg(a,k+41)))*16);inv=kg_inverse(world);}
+    else{world=kg_matrix(a,k);inv=kg_matrix(a,k+12);}
+    int base,kg_step;float w;vertexRange(a,k,h.type,r.time,base,kg_step,w);if(base<0){Differentials emptyD=Differentials(V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),Mat(V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.)));return emptyD;}
+    V p0=vertex(a,base+3*idx(a,15,tri),kg_step,w);
+    V u=sub(vertex(a,base+3*idx(a,15,tri+1),kg_step,w),p0),v=sub(vertex(a,base+3*idx(a,15,tri+2),kg_step,w),p0);
+    if((flags&4)==0){u=dir(world,u);v=dir(world,v);}
+    if(s.back!=0){u=scale(u,-1.f);v=scale(v,-1.f);}
+    return Differentials(dx,dy,kg_point(inv,s.p),solve(u,v,dx,ng),solve(u,v,dy,ng),inv);
+}
+#if (DUO_NORM_MASK & 8)
+DK V fallback(V n,V ref){float d=kg_dot(n,n);return d>0.f?scale(n,cameraInvLength51(d)):ref;}
+#else
+DK V fallback(V n,V ref){float d=root(kg_dot(n,n));return d>0.f?scale(n,quotient(1.f,d)):ref;}
+#endif
+NO V perturb(Differentials d,V n,float c,float x,float y,float height,float strength,float width){
+    V rx=kg_cross(d.dy,n),ry=kg_cross(n,d.dx);float det=kg_dot(d.dx,rx);
+    V gradient=add(scale(rx,x-c),scale(ry,y-c));
+    V z=safe(sub(scale(n,mul(width,abs32(det))),scale(gradient,det<0.f?-height:height)));
+    if(z.x==0.f&&z.y==0.f&&z.z==0.f)return n;
+    return norm(add(scale(z,strength),scale(n,1.f-strength)));
+}
+
+DK int kg_byte(U w,int k){return int((w>>(k*8))&255u);}
+DK void store(Stack s,int j,V v){QSTATE.nodes[j]=v.x;QSTATE.nodes[j+1]=v.y;QSTATE.nodes[j+2]=v.z;}
+DK V value(Stack s,int j){return V(QSTATE.nodes[j],QSTATE.nodes[j+1],QSTATE.nodes[j+2]);}
+DK float load(Arena a,Stack s,int pc){float u=kg(a,pc);return (bits(u)>>8)==0x7fc000u?QSTATE.nodes[kg_byte(bits(u),0)]:u;}
+DK V load3(Arena a,Stack s,int pc){U n=bits(kg(a,pc));return (n>>8)==0x7fc000u?value(s,kg_byte(n,0)):fetch(a,pc);}
+DK Attributes invalid(int tag){V black=V(0.f,0.f,0.f);return Attributes(black,0.f,black,0.f,0.f,0.f,0.f,-tag,0.,0.,0.,V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),0.);}
+// Project the generated-coordinate tangent onto the original kg_smooth normal.
+NO V surfaceTangent(Arena a,Ray r,Hit h,Shade sd){
+    int k=int(src[24])+60*h.obj,at=int(bits(kg(a,k+40))),n=int(bits(kg(a,30)));
+    for(int j=0;j<12&&at>=0&&at<n;j++,at+=2){
+        int tag=idx(a,22,4*at);if(tag==0)break;if(tag!=9)continue;
+        if(idx(a,22,4*at+3)!=131080)break;
+        int base=idx(a,22,4*at+2),tri=3*h.prim,size=int(bits(kg(a,33)));
+        int u=base+idx(a,15,tri),v=base+idx(a,15,tri+1),w=base+idx(a,15,tri+2);
+        if(u<0||u>=size||v<0||v>=size||w<0||w>=size)break;
+        V p=add(add(scale(fetch(a,int(src[41])+3*u),1.f-h.u-h.v),scale(fetch(a,int(src[41])+3*v),h.u)),scale(fetch(a,int(src[41])+3*w),h.v));
+        Mat inv;if((idx(a,11,h.obj)&2)!=0)inv=kg_inverse(motion_at(a,r.time,int(src[26])+16*int(bits(kg(a,k+41)))));else inv=kg_matrix(a,k+12);
+        V data=transposed(inv,V(.5f-p.y,p.x-.5f,0.f));return kg_cross(sd.n,norm(kg_cross(data,sd.n)));
+    }
+    return V(0.f,0.f,0.f);
+}
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from Cycles 5.1.2 kernel/svm. Input restricted to the two audited immutable node streams.
+DK float scalar(Stack s,int slot,float other){return slot==255?other:QSTATE.nodes[slot];}
+NO Attributes evaluate(Arena a,Ray r,Hit h,Shade sd){
+    if(sd.shader<0)return invalid(100);
+    int start=int(src[56]),limit=start+4*int(bits(kg(a,48)));
+    int pc=start+4*sd.offset,end=start+4*idx(a,41,sd.shader*4+2);
+    if(pc<start||pc>=end||end>limit)return invalid(101);
+    Stack s=Stack(0);for(int clear=0;clear<32;clear++)QSTATE.nodes[clear]=0.f;Differentials d=Differentials(V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),Mat(V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.)));bool haveD=false;
+    for(int j=0;j<40&&pc+4<=end;j++){
+        int op=int(bits(kg(a,pc)));U y=bits(kg(a,pc+1)),z=bits(kg(a,pc+2)),w=bits(kg(a,pc+3));
+        if(op==13||op==31||op==32){
+            if(y!=1u||z>29)return invalid(103);
+            if(!haveD){d=differential(a,r,h,sd);haveD=true;}
+            V pos=d.lp;if(op!=13)pos=kg_point(d.inv,add(sd.p,scale(op==31?d.lx:d.ly,kg(a,pc+3))));
+            store(s,int(z),pos);pc+=4;
+        }else if(op==14){QSTATE.nodes[int(z)]=kg(a,pc+1);pc+=4;
+        }else if(op==15){store(s,int(y),fetch(a,pc+5));pc+=8;
+        }else if(op==44){
+            if(y!=2u)return invalid(104);V u=value(s,kg_byte(z,0)),v=value(s,kg_byte(z,1));
+            store(s,kg_byte(w,1),V(mul(u.x,v.x),mul(u.y,v.y),mul(u.z,v.z)));pc+=4;
+        }else if(op==25){
+            if((y>>8)!=0xffffffu||z!=0xffffffffu||kg(a,pc+11)!=0.f||bits(kg(a,pc+12))!=3u||bits(kg(a,pc+13))!=1u||bits(kg(a,pc+14))!=1u)return invalid(105);
+            V v=scale(value(s,kg_byte(y,0)),kg(a,pc+5));QSTATE.nodes[kg_byte(w,1)]=noise_fbm(v,kg(a,pc+6),kg(a,pc+7),kg(a,pc+8),true);pc+=16;
+        }else if(op==45){
+            if(z!=1u||bits(kg(a,pc+4))!=257u||pc+1036>end)return invalid(107);
+            float fac=mul(mn(1.f,mx(0.f,QSTATE.nodes[kg_byte(y,0)])),256.f);int k=int(fac),base=pc+8+4*k;
+            float t=fac-float(k);V x=fetch(a,base);if(t>0.f)x=add(scale(x,1.f-t),scale(fetch(a,base+4),t));
+            store(s,kg_byte(y,1),x);pc+=1036;
+        }else if(op==85){
+            if(z!=0xffffffffu||kg(a,pc+4)!=0.f||kg(a,pc+5)!=1.f)return invalid(108);
+            float low=kg(a,pc+6),high=kg(a,pc+7);QSTATE.nodes[kg_byte(w,2)]=low+mul(QSTATE.nodes[int(y)],high-low);pc+=12;
+        }else if(op==87){
+            float low=QSTATE.nodes[kg_byte(z,0)],high=QSTATE.nodes[kg_byte(z,1)];QSTATE.nodes[int(w)]=mn(mx(low,high),mx(mn(low,high),QSTATE.nodes[int(y)]));pc+=8;
+        }else if(op==11){
+            if(y==1u)store(s,int(z),sd.n);else if(y==2u)store(s,int(z),surfaceTangent(a,r,h,sd));else return invalid(109);pc+=4;
+        }else if(op==26){
+            if(!haveD||kg_byte(y,2)!=0||kg_byte(w,1)!=255)return invalid(110);
+            V normal=value(s,kg_byte(y,0));V b=perturb(d,normal,QSTATE.nodes[kg_byte(z,0)],QSTATE.nodes[kg_byte(z,1)],QSTATE.nodes[kg_byte(z,2)],QSTATE.nodes[kg_byte(y,1)],QSTATE.nodes[kg_byte(z,3)],kg(a,pc+4));
+            store(s,kg_byte(w,0),b);pc+=8;
+        }else if(op==8){
+            float f=mn(mx(QSTATE.nodes[kg_byte(y,0)],0.f),1.f),weight=scalar(s,kg_byte(y,1),1.f);
+            QSTATE.nodes[kg_byte(y,2)]=mul(weight,1.f-f);QSTATE.nodes[kg_byte(y,3)]=mul(weight,f);pc+=4;
+        }else if(op==2&&kg_byte(y,0)==40&&pc+16<=end){
+            int normal=int(bits(kg(a,pc+4)));U p=bits(kg(a,pc+5)),q=bits(kg(a,pc+7)),b=bits(kg(a,pc+8)),c=bits(kg(a,pc+9)),t=bits(kg(a,pc+11));
+            V base=kg_byte(p,0)==255?fetch(a,pc+13):value(s,kg_byte(p,0));
+            V n=fallback(normal==255?sd.n:value(s,normal),sd.n);
+            Attributes zres=Attributes(base,scalar(s,kg_byte(y,2),kg(a,pc+3)),n,scalar(s,kg_byte(p,1),0.f),scalar(s,kg_byte(y,1),kg(a,pc+2)),scalar(s,kg_byte(p,2),1.f),scalar(s,kg_byte(b,2),0.f),sd.shader,0.,0.,0.,V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),0.);
+            zres.coat=scalar(s,kg_byte(b,1),0.f);zres.coatR=scalar(s,kg_byte(c,0),.03f);zres.cn=fallback(kg_byte(p,3)==255?n:value(s,kg_byte(p,3)),sd.n);
+            if(kg_byte(q,1)!=255)zres.emit=scale(value(s,kg_byte(q,1)),scalar(s,kg_byte(q,0),0.f));
+            zres.anis=scalar(s,kg_byte(q,2),0.f);if(zres.anis>0.f){if(kg_byte(t,3)>29||scalar(s,kg_byte(t,2),0.f)!=0.f)return invalid(116);zres.tangent=value(s,kg_byte(t,3));if(kg_dot(zres.tangent,zres.tangent)<1.e-10f)return invalid(117);}
+            zres.mixW=scalar(s,kg_byte(y,3),1.f);
+            if(kg_byte(y,3)!=255){
+                if(pc+28>end||bits(kg(a,pc+16))!=5u||bits(kg(a,pc+20))!=2u||kg_byte(bits(kg(a,pc+21)),0)!=8)return invalid(114);
+                int other=kg_byte(bits(kg(a,pc+21)),3),nt=int(bits(kg(a,pc+24)));if(other>=32||nt>29)return invalid(115);
+                zres.trans=scale(fetch(a,pc+17),QSTATE.nodes[other]);zres.tn=fallback(value(s,nt),sd.n);
+            }
+            return zres;
+        }else return invalid(112);
+    }
+    return invalid(113);
+}
+
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+// Cycles 5.3.1 Principled layered opaque reflection. Only validated SVM programs are admitted.
+DK float sat(float x){return mx(0.f,mn(x,1.f));}
+DK float sq(float x){return mul(x,x);}
+DK V splat(float x){return V(x,x,x);}
+DK float mix1(float a,float b,float t){return a+mul(t,b-a);}
+DK V towardsWhite(V v,float t){return add(v,scale(sub(splat(1.f),v),t));}
+DK float mean3(V a){return mul((a.x+a.y)+a.z,1.f/3.f);}
+DK V product(V x,V y){return V(mul(x.x,y.x),mul(x.y,y.y),mul(x.z,y.z));}
+DK int lutptr(Arena a,int k){return a.lightTable+int(bits(kg(a,316+k)));}
+NO float read2(Arena a,int at,float u,float v){
+    float y=mul(sat(v),31.f);int j=int(y);float t=y-float(j);u=sat(u);
+    float l=lookup(a,at+32*j,31,u);if(t==0.f)return l;
+    return blend(l,lookup(a,at+32*(j+1),31,u),t);
+}
+NO float read2small(Arena a,int at,float u,float v){
+    float y=mul(sat(v),15.f);int j=int(y);float t=y-float(j);u=sat(u);
+    float l=lookup(a,at+16*j,15,u);if(t==0.f)return l;
+    return blend(l,lookup(a,at+16*(j+1),15,u),t);
+}
+NO float read3(Arena a,int at,float u,float v,float w){
+    float z=mul(sat(w),15.f);int k=int(z);float t=z-float(k);
+    float l=read2small(a,at+256*k,u,v);if(t==0.f)return l;
+    return blend(l,read2small(a,at+256*(k+1),u,v),t);
+}
+DK float darken(float fresnel,float ea,float missing){
+    float fms=ratio(mul(fresnel,ea),1.f-mul(fresnel,1.f-ea));
+    return ratio(1.f+mul(fms,missing),1.f+missing);
+}
+NO V validN(V n,V g,V wi){
+    float z=kg_dot(wi,g),t=mn(mul(.9f,z),.01f);
+    if(kg_dot(g,sub(scale(n,2.f*kg_dot(n,wi)),wi))>=t)return n;
+    V axis=fallback(sub(n,scale(g,kg_dot(n,g))),n);float x=kg_dot(wi,axis);
+    float a=sq(x)+sq(z),b=2.f*(a+mul(z,t)),c=sq(t+z),d=root(sq(b)-mul(4.f*a,c));
+    float nz2=ratio(.25f*(x<0.f?b+d:b-d),a);
+    return add(scale(axis,root(1.f-nz2)),scale(g,root(nz2)));
+}
+
+
+DK void insertLobe(inout Layers p,int type,float sw,V w){p.items[p.count++]=Lobe(type,sw,w);}
+NO float glassFresnel(float cosTheta,float eta);
+NO bool layers(Arena a,Attributes z,Shade sd,V wi,inout Layers p){
+    if(z.shader<0||z.ior<1.01f||z.ior>4.f||z.alpha!=1.f||!(z.rough>0.f))return false;
+    p.n=z.n;p.ns=((idx(a,42,8*z.shader+4)&32768)!=0)?validN(z.n,sd.ng,wi):z.n;p.nh=safe(add(z.n,scale(sub(z.cn,z.n),sat(z.coat))));
+    p.count=0;p.metal=-1;p.dielectric=-1;p.coat=-1;p.nc=z.cn;p.tn=z.tn;if(z.mixW<1.f&&(idx(a,42,8*z.shader+4)&32768)!=0)p.tn=validN(z.tn,sd.ng,wi);p.ca=sq(z.coatR);
+    float w=z.mixW;
+    if(z.sheen>0.f){
+        int base=lutptr(a,7);float u=kg_dot(p.nh,wi);
+        p.A=read2(a,base,u,.5f);p.B=read2(a,base+1024,u,.5f);
+        float albedo=read2(a,base+2048,u,.5f);if(abs32(p.A)<1e-5f||albedo<1e-5f)return false;
+        float sw=mul(w,z.sheen);float h=mul(sw,albedo);insertLobe(p,7,mul(mean3(splat(sw)),albedo),splat(h));w-=h;
+    }
+    if(z.coat>0.f){
+        if((idx(a,42,8*z.shader+4)&32768)!=0)p.nc=validN(z.cn,sd.ng,wi);
+        float f=glassFresnel(kg_dot(p.nc,wi),1.5f),cw=mul(w,z.coat);
+        p.coat=p.count;insertLobe(p,12,mul(mean3(splat(cw)),mean3(splat(f))),splat(cw));w=mx(0.f,w-mul(cw,f));
+    }
+    p.emit=scale(z.emit,w);
+    p.alpha=sq(sat(z.rough));p.ay=p.alpha;
+    if(z.anis>0.f){float aspect=root(1.f-mul(z.anis,.9f));p.alpha=ratio(p.alpha,aspect);p.ay=mul(p.ay,aspect);p.bx=norm(kg_cross(p.ns,z.tangent));p.ax=kg_cross(p.bx,p.ns);}
+    float u=root(root(mul(p.alpha,p.ay))),v=kg_dot(wi,p.ns);
+    float e=read2(a,lutptr(a,1),u,v),ea=lookup(a,lutptr(a,2),31,u);
+    float missing=ratio(1.f-e,e);p.energy=1.f+missing;
+    if(mul(w,z.metal)>1.e-5f){
+        V base=V(sat(z.base.x),sat(z.base.y),sat(z.base.z));
+        V alb=towardsWhite(base,read3(a,lutptr(a,9),u,v,.5f)),f=towardsWhite(base,1.f/21.f);
+        V dark=V(darken(f.x,ea,missing),darken(f.y,ea,missing),darken(f.z,ea,missing));
+        V wc=splat(mul(w,z.metal));p.metal=p.count;
+        insertLobe(p,12,mul(mul(mean3(wc),mean3(alb)),mean3(dark)),product(wc,dark));w=mul(w,1.f-z.metal);
+    }
+    if(w>1.e-5f){
+    float eta=z.ior,fr=ratio(eta-1.f,eta+1.f),f0=sq(fr);
+    float alb=mix1(f0,1.f,read3(a,lutptr(a,8),u,v,root(abs32(fr))));
+    float fss=ratio(eta-1.f,4.08567f+mul(1.00071f,eta));
+    float dark=darken(mix1(f0,1.f,sat(ratio(fss-f0,1.f-f0))),ea,missing);
+    float wc=mul(w,dark);p.dielectric=p.count;
+    insertLobe(p,12,mul(mul(mean3(splat(w)),mean3(splat(alb))),mean3(splat(dark))),splat(wc));
+    V diffuse=scale(z.base,mx(0.f,w-mul(alb,wc)));
+    if(mean3(diffuse)>1.e-5f)insertLobe(p,2,mean3(diffuse),diffuse);
+    }
+    if(z.mixW<1.f&&mean3(z.trans)>1.e-5f)insertLobe(p,9,mean3(z.trans),z.trans);return true;
+}
+NO int chooseLobe(Layers p,inout V random){
+    float sum=0.f;for(int j=0;j<p.count;j++)sum+=p.items[j].sw;
+    float r=mul(random.z,sum),part=0.f;
+    for(int j=0;j<p.count;j++){
+        float sw=p.items[j].sw;float next=part+sw;
+        if(r<next){random.z=ratio(r-part,sw);return j;}part=next;
+    }
+    return 0;
+}
+
+// SPDX-License-Identifier: Apache-2.0
+// Concentric sampling, GGX VNDF and sheen LTC, for original Cycles KG inputs.
+DK V world(V q,V x,V y,V n){return add(add(scale(x,q.x),scale(y,q.y)),scale(n,q.z));}
+DK void basis(V n,inout V x,inout V y){
+    V t=V(n.z-n.y,n.x-n.z,n.y-n.x);if(n.x==n.y&&n.y==n.z)t=V(n.z-n.y,n.x+n.z,-n.y-n.x);
+    x=norm(t);y=kg_cross(n,x);
+}
+DK void sheenBasis(V n,V wi,inout V x,inout V y){
+    y=safe(kg_cross(n,wi));if(kg_dot(y,y)<.99f)basis(n,x,y);else x=kg_cross(y,n);
+}
+// Extended kg_precision from pairs of binary32, no fused multiply-add or double support required.
+
+NO V circle(float phi,float radius){
+    bool swap=phi>.7853981633974483f;
+    SplitF x=SplitF(phi,0.f);if(swap)x=sum2F(x,SplitF(-1.5707963705063e+0f,4.3711388286738e-8f));
+    SplitF z=prod2F(x,x);
+    SplitF c=SplitF(-2.75573199814971e-07f,7.57511220905119e-15f);
+    c=sum2F(SplitF(2.48015876422869e-05f,-3.40699609366682e-13f),prod2F(c,z));
+    c=sum2F(SplitF(-1.3888889225200e-3f,3.3631094437103e-11f),prod2F(c,z));
+    c=sum2F(SplitF(4.1666667908430e-2f,-1.2417634698281e-9f),prod2F(c,z));
+    c=sum2F(SplitF(-5.0000000000000e-1f,0.0000000000000e+0f),prod2F(c,z));
+    c=sum2F(SplitF(1.0000000000000e+0f,0.0000000000000e+0f),prod2F(c,z));
+    SplitF b=SplitF(2.75573188446288e-06f,3.79357122429723e-14f);
+    b=sum2F(SplitF(-1.9841270113830e-4f,2.7255968749335e-12f),prod2F(b,z));
+    b=sum2F(SplitF(8.3333337679505e-3f,-4.3461720333760e-10f),prod2F(b,z));
+    b=sum2F(SplitF(-1.6666667163372e-1f,4.9670538793123e-9f),prod2F(b,z));
+    b=sum2F(SplitF(1.0000000000000e+0f,0.0000000000000e+0f),prod2F(b,z));
+    float t=prod2F(x,b).hi;
+    return V(mul(radius,swap?-t:c.hi),mul(radius,swap?c.hi:t),0.f);
+}
+NO V diskSample(V v){
+    float a=2.f*v.x-1.f,b=2.f*v.y-1.f;
+    if(a==0.f&&b==0.f)return splat(0.f);
+    bool first=sq(a)>sq(b);float r=first?a:b;
+    float phi=first?mul(.7853981633974483f,ratio(b,a)):1.5707963267948966f-mul(.7853981633974483f,ratio(a,b));
+    return circle(phi,r);
+}
+NO V visible(V wi,float alpha,float ay,V disk){
+    V h=norm(V(mul(alpha,wi.x),mul(ay,wi.y),wi.z));
+    float t=sq(h.x)+sq(h.y);V x=V(1.f,0.f,0.f),y=V(0.f,1.f,0.f);
+    if(t>1.e-7f){x=scale(V(-h.y,h.x,0.f),cameraInvLength51(t));y=kg_cross(h,x);}
+    disk.y=mix1(root(1.f-sq(disk.x)),disk.y,.5f*(1.f+h.z));
+    disk.z=root(1.f-(sq(disk.x)+sq(disk.y)));
+    V b=world(disk,x,y,h);
+    return norm(V(mul(alpha,b.x),mul(ay,b.y),mx(0.f,b.z)));
+}
+
+NO Scatter scatter(Layers p,int j,V wi,V ng,V rnd){
+    V disk=diskSample(rnd),x,y;Scatter s=Scatter(V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),0);int type=p.items[j].type;
+    if(type==12){
+        V sn=j==p.coat?p.nc:p.ns;float d=kg_dot(sn,wi);if(d<=0.f)return s;
+        if(j!=p.coat&&p.alpha!=p.ay){x=p.ax;y=p.bx;}else basis(sn,x,y);s.localWo=visible(V(kg_dot(x,wi),kg_dot(y,wi),d),j==p.coat?p.ca:p.alpha,j==p.coat?p.ca:p.ay,disk);
+        s.H=world(s.localWo,x,y,sn);s.wo=sub(scale(s.H,2.f*kg_dot(s.H,wi)),wi);
+        if(kg_dot(s.wo,ng)<0.f||kg_dot(s.wo,sn)<0.f)return s;
+    }else{
+        disk.z=root(1.f-(sq(disk.x)+sq(disk.y)));
+        if(type==7){
+            sheenBasis(p.nh,wi,x,y);
+            s.localWo=norm(V(disk.x-mul(disk.z,p.B),disk.y,mul(disk.z,p.A)));
+            s.wo=world(s.localWo,x,y,p.nh);
+        }else{
+            V axis=type==9?scale(p.tn,-1.f):p.n;basis(axis,x,y);s.localWo=disk;s.wo=world(disk,x,y,axis);
+        }
+        if((type==9?-1.f:1.f)*kg_dot(ng,s.wo)<=0.f||s.localWo.z<=0.f)return s;
+    }
+    s.valid=1;return s;
+}
+DK V randomAt(Arena a,int i,int kg_sample,U dim){
+    return sequence427(a,U(kg_sample),dim,3);
+}
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+// Reflective BSDF evaluation, sampling balance and throughput. No kg_input from reference images.
+DK float smith(float a2,float d){
+    return .5f*(root(1.f+mul(a2,mx(0.f,ratio(1.f,sq(d))-1.f)))-1.f);
+}
+NO float diffuseShadow(V kg_smooth,V n,V wo,bool eval,bool diffuse,bool correct){
+    if(kg_smooth.x==n.x&&kg_smooth.y==n.y&&kg_smooth.z==n.z)return 1.f;
+    float i=kg_dot(kg_smooth,wo),d=kg_dot(kg_smooth,n);
+    if((eval||diffuse)&&mul(mul(i,d),kg_dot(n,wo))<0.f)return 0.f;
+    if(!diffuse||!correct)return 1.f;
+    i=abs32(i);d=abs32(d);if(d>=1.f||i>=1.f)return 1.f;if(i<1.e-6f)return 0.f;
+    float a2=d>0.f?sat(.125f*(ratio(1.f,sq(d))-1.f)):1.f;
+    return ratio(1.f,1.f+smith(a2,i));
+}
+NO float glassFresnel(float cosTheta,float eta){
+    float c=abs32(cosTheta);float den=sq(eta)-(1.f-sq(c));if(den<=0.f)return 1.f;
+    float t=-ratio(root(den),eta);float r=mul(eta,t),p=mul(eta,c);
+    float rs=ratio(c+r,c-r),rp=ratio(t+p,p-t);
+    float f=.5f*(sq(rs)+sq(rp)),f0=sq(ratio(eta-1.f,eta+1.f));
+    return mix1(f0,1.f,sat(ratio(f-f0,1.f-f0)));
+}
+NO V ggx(Layers p,Attributes z,Scatter s,int j,V wi,bool picked,bool general416,inout float pdf){
+    V n=j==p.coat?p.nc:p.ns;float ci=kg_dot(n,wi),co=kg_dot(n,s.wo);if(ci<=0.f||co<=0.f)return splat(0.f);
+    // Match bsdf_microfacet_eval: H *= safe_divide(1, len(H)).
+    // The surface normal and sampled H follow different upstream code paths.
+    V h=s.H;
+    if(!picked){
+        V sum416=add(wi,s.wo);
+        if(general416){
+            float l416=root(kg_dot(sum416,sum416));
+            h=l416>0.f?scale(sum416,ratio(1.f,l416)):sum416;
+        }else h=safe(sum416);
+    }
+    float ch=kg_dot(h,wi),nm=picked?s.localWo.z:kg_dot(n,h);
+    float a2=sq(j==p.coat?p.ca:p.alpha),hn=mn(sq(nm),1.f);
+    float d=ratio(a2,mul(3.1415926535897932f,sq(1.f-hn+mul(a2,hn))));
+    float kg_common=ratio(d,ci)*.25f,li=smith(a2,ci),lo=smith(a2,co);
+    if(j!=p.coat&&p.alpha!=p.ay){
+        V hh=picked?s.localWo:V(kg_dot(p.ax,h),kg_dot(p.bx,h),nm);hh.x=ratio(hh.x,p.alpha);hh.y=ratio(hh.y,p.ay);
+        d=ratio(.31830988618379067f,mul(mul(p.alpha,p.ay),sq(kg_dot(hh,hh))));kg_common=.25f*ratio(d,ci);
+        float ti=sq(mul(p.alpha,kg_dot(p.ax,wi)))+sq(mul(p.ay,kg_dot(p.bx,wi)));
+        float to=sq(mul(p.alpha,kg_dot(p.ax,s.wo)))+sq(mul(p.ay,kg_dot(p.bx,s.wo)));
+        li=.5f*(root(1.f+ratio(ti,sq(ci)))-1.f);lo=.5f*(root(1.f+ratio(to,sq(co)))-1.f);
+    }
+    pdf=ratio(kg_common,1.f+li);
+    V f;
+    if(j==p.metal){float u=sat(1.f-ch);V base=V(sat(z.base.x),sat(z.base.y),sat(z.base.z));f=towardsWhite(base,mul(sq(sq(u)),u));}
+    else f=splat(glassFresnel(ch,z.ior));
+    V value=picked?scale(f,ratio(kg_common,1.f+li+lo)):over(scale(f,kg_common),1.f+lo+li);
+    return j==p.coat?value:scale(value,p.energy);
+}
+NO float sheenPdf(Layers p,Scatter s,V wi,bool picked){
+    V v=s.localWo;if(!picked){V x,y;sheenBasis(p.nh,wi,x,y);v=V(kg_dot(s.wo,x),kg_dot(s.wo,y),kg_dot(s.wo,p.nh));}
+    float len=sq(mul(p.A,v.x)+mul(p.B,v.z))+sq(mul(p.A,v.y))+sq(v.z);
+    return mul(mul(.31830988618379067f,mx(0.f,v.z)),sq(ratio(p.A,len)));
+}
+
+NO Transport contribute(Arena a,Layers p,Attributes z,Shade sd,V wi,Scatter s,int choice,int excluded){
+    Transport v=Transport(0.,0.,V(0.,0.,0.),V(0.,0.,0.));float normP=0.f,normW=0.f,rough=0.f;
+    bool correct=(idx(a,42,8*z.shader+4)&32768)!=0;
+    for(int k=-1;k<p.count;k++){
+        if(k==choice)continue;
+        int j=k<0?choice:k;bool picked=k<0;
+        if(j<0)continue;
+        Lobe b=p.items[j];normW+=b.sw;
+        V n=b.type==12?(j==p.coat?p.nc:p.ns):(b.type==7?p.nh:(b.type==9?p.tn:p.n));
+        float shadow=diffuseShadow(sd.n,n,s.wo,!picked,b.type!=12,correct);
+        if(!picked&&shadow==0.f)continue;
+        float pdf=0.f;V raw;
+        if(b.type==12)raw=ggx(p,z,s,j,wi,picked,bits(kg(a,58))==0x4c414d42u,pdf);
+        else{
+            if(b.type==7)pdf=sheenPdf(p,s,wi,picked);
+            else pdf=mul(.31830988618379067f,picked?s.localWo.z:mx(0.f,b.type==9?-kg_dot(p.tn,s.wo):kg_dot(p.n,s.wo)));
+            raw=splat(pdf);
+        }
+        if(pdf<=0.f){if(picked)return v;continue;}
+        if((excluded&(b.type==12?67108864:(b.type==9?33554432:134217728)))==0)v.color=add(v.color,product(scale(raw,shadow),b.color));
+        float w=mul(pdf,b.sw);normP+=w;rough+=mul(w,b.type==12?(j==p.coat?sq(p.ca):mul(p.alpha,p.ay)):1.f);
+    }
+    if(normP>0.f&&normW>0.f){v.pdf=ratio(normP,normW);v.rough=ratio(rough,normP);v.weight=over(v.color,v.pdf);}
+    return v;
+}
+
+
+
+DK float madd(float a,float b,float c){return mul(a,b)+c;}
+NO void fastPair(float x, out float sine, out float cosine)
+{
+  /* Same argument reduction as fast_sin. */
+  int q = int(x*.31830988618379067f+(x<0.f?-.5f:.5f));
+  float qf = float(q);
+  x = madd(qf, -0.78515625f * 4, x);
+  x = madd(qf, -0.00024187564849853515625f * 4, x);
+  x = madd(qf, -3.7747668102383613586e-08f * 4, x);
+  x = madd(qf, -1.2816720341285448015e-12f * 4, x);
+  x = 1.5707963267948966f - (1.5707963267948966f - x);  // crush denormals
+  float s = x * x;
+  /* NOTE: same exact polynomials as fast_sinf() and fast_cosf() above. */
+  if ((q & 1) != 0) {
+    x = -x;
+  }
+  float su = 2.6083159809786593541503e-06f;
+  su = madd(su, s, -0.0001981069071916863322258f);
+  su = madd(su, s, +0.00833307858556509017944336f);
+  su = madd(su, s, -0.166666597127914428710938f);
+  su = madd(s, su * x, x);
+  float cu = -2.71811842367242206819355e-07f;
+  cu = madd(cu, s, +2.47990446951007470488548e-05f);
+  cu = madd(cu, s, -0.00138888787478208541870117f);
+  cu = madd(cu, s, +0.0416666641831398010253906f);
+  cu = madd(cu, s, -0.5f);
+  cu = madd(cu, s, +1.0f);
+  if ((q & 1) != 0) {
+    cu = -cu;
+  }
+  su = mn(1.f,mx(-1.f,su));
+  cu = mn(1.f,mx(-1.f,cu));
+  sine = su;
+  cosine = cu;
+}
+NO float arc(float z){
+    float v=sat(abs32(z));bool high=v>.5f;float x=high?root(.5f*(1.f-v)):v;
+    float q=x*x;
+    float f=0.0064472103119f;
+    f=0.0073125258736f+q*f;
+    f=0.0083903358096f+q*f;
+    f=0.0097616095292f+q*f;
+    f=0.011551800896f+q*f;
+    f=0.013964843750f+q*f;
+    f=0.017352764423f+q*f;
+    f=0.022372159091f+q*f;
+    f=0.030381944444f+q*f;
+    f=0.044642857143f+q*f;
+    f=0.075000000000f+q*f;
+    f=0.16666666667f+q*f;
+    float result=x*(1.f+q*f);if(high)result=3.141592653589793f*.5f-2.f*result;
+    return z<0.f?-result:result;
+}
+
+
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+// Cycles light tree, specialized to loaded rectangular area lights, single-emitter leaves.
+DK float clamp11(float v){return mn(1.f,mx(-1.f,v));}
+DK float sinCone(float x){return root(mx(0.f,1.f-sq(x)));}
+DK V abs3(V v){return V(abs32(v.x),abs32(v.y),abs32(v.z));}
+
+
+NO Pair importance(bool trans,V n,V axis,V d,float cu,float o,float e,float energy,float nearD,float farD){
+    Pair r=Pair(0.f,0.f);float su=sinCone(cu),ci=kg_dot(d,n),si=sinCone(ci);
+    if(trans)ci=abs32(ci);float a=ci>=cu?1.f:mul(ci,cu)+mul(si,su);if(!trans&&a<0.f)return r;
+    float b=mx(mul(ci,cu)-mul(si,su),0.f);
+    float ct=(axis.x==-d.x&&axis.y==-d.y&&axis.z==-d.z)?1.f:-kg_dot(axis,d),st=sinCone(ct),cs=mul(ct,cu)+mul(st,su);
+    float so,co;fastPair(o,so,co);float coneValue;
+    if(ct>=cu||cs>=co)coneValue=1.f;
+    else if(o+e>3.141592653589793f||cs>direction(o+e).x)coneValue=mul(cs,co)+mul(sinCone(cs),so);
+    else return r;
+    r.hi=abs32(mul(mul(mul(a,energy),coneValue),ratio(1.f,sq(nearD))));
+    float cc=mul(ct,cu)-mul(st,su);float s2,c2;fastPair(e-o,s2,c2);
+    if(e-o<0.f||ct<0.f||cu<0.f||cc<c2)return r;
+    float outgoing=mul(cc,co)-mul(sinCone(cc),so);
+    r.lo=abs32(ratio(mul(mul(b,energy),outgoing),sq(farD)));return r;
+}
+NO Pair emitter430(Arena a,int emitter,V p,V n){
+        Pair none=Pair(0.f,0.f);
+        if(emitter<0||emitter>=int(bits(kg(a,42))))return none;
+        int j=int(src[50])+8*emitter,id=~int(bits(kg(a,j+3)));if(id<0||id>=int(bits(kg(a,38))))return none;
+        int l=int(src[46])+28*id;V c=fetch(a,l+1),axis=fetch(a,l+20),to=sub(c,p);
+        U kind430=bits(kg(a,l));
+        if(kind430==1u){
+            float sa,ca;fastPair(kg(a,j+1),sa,ca);
+            return importance(a.transmission,n,c,scale(c,-1.f),ca,kg(a,j),kg(a,j+1),kg(a,j+2),1.f,ratio(1.f,ca));
+        }
+        if(kind430==0u){
+            float lo=root(kg_dot(to,to)),hi=lo,rad=kg(a,l+15),cap;
+            V dir430=lo>0.f?over(to,lo):splat(0.f);
+            if(bits(kg(a,l+20))!=0u){
+                if(lo>rad){cap=sinCone(ratio(rad,lo));hi=ratio(lo,cap);}
+                else{cap=-1.f;lo=ratio(rad,1.4142135623730951f);hi=lo;}
+            }else{
+                hi=root(sq(rad)+sq(lo));if(!(hi>0.f))return none;
+                cap=ratio(lo,hi);
+            }
+            if(!(lo>0.f))return none;
+            return importance(a.transmission,n,safe(scale(to,-1.f)),dir430,cap,0.f,kg(a,j+1),kg(a,j+2),lo,hi);
+        }
+        if(kind430!=3u)return none;
+        V u=scale(fetch(a,l+12),kg(a,l+15)),v=scale(fetch(a,l+16),kg(a,l+19));
+        if(!a.transmission&&(kg_dot(axis,to)>=0.f||kg_dot(n,to)+abs32(kg_dot(n,u))+abs32(kg_dot(n,v))<=0.f))return none;
+        float kg_distance=root(kg_dot(to,to));V d=over(to,kg_distance);float farD=kg_distance,cu=2.f;
+        for(int j0=0;j0<4;j0++){
+            V corner=sub(add(add(scale(u,float(j0&1)-.5f),scale(v,float(j0>>1)-.5f)),c),p);
+            float len=root(kg_dot(corner,corner));farD=mx(farD,len);cu=mn(cu,kg_dot(d,over(corner,len)));
+        }
+        return importance(a.transmission,n,axis,d,cu,kg(a,j),kg(a,j+1),kg(a,j+2),kg_distance,farD);
+}
+// Sampling and MIS use the same normalized per-leaf probabilities.
+NO int cluster430(Arena a,V p,V n,int first,int count,float r,int target430,inout float pdf){
+    if(count<=0||count>32||first<0||first>int(bits(kg(a,42)))-count)return -1;
+    if(count==1){
+        if(target430>=0&&target430!=first)return -1;
+        Pair only430=emitter430(a,first,p,n);
+        if(!(only430.hi>0.f))return -1;
+        return ~idx(a,36,first*8+3);
+    }
+    bool upper=r>.5f;
+    r=r*2.f-(upper?1.f:0.f);
+    U validMask=0u;
+    int validCount=0,chosen=-1;
+    Pair sel=Pair(0.f,0.f);
+    float hi430=0.f,lo430=0.f;
+    for(int i=0;i<count;i++){
+        int ix=first+i;
+        Pair v=emitter430(a,ix,p,n);
+        hi430+=v.hi;lo430+=v.lo;
+        if(v.hi>0.f){validMask|=1u<<i;validCount++;}
+        if(target430>=0){
+            if(ix==target430){chosen=ix;sel=v;}
+        }else{
+            float w=upper?v.hi:v.lo;
+            if(w>0.f){
+                if(chosen<0){chosen=ix;sel=v;}
+                else{
+                    float threshold=ratio(w,upper?hi430:lo430);
+                    if(r<=threshold){chosen=ix;sel=v;r=sat(ratio(r,threshold));}
+                    else r=sat(ratio(r-threshold,1.f-threshold));
+                }
+            }
+        }
+    }
+    if(validCount==0||!(hi430>0.f))return -1;
+    if(lo430==0.f&&!upper&&target430<0){
+        int seen430=0;
+        for(int i=0;i<count;i++)if((validMask&(1u<<i))!=0u){
+            seen430++;
+            if(seen430==1)chosen=first+i;
+            else{
+                float threshold=ratio(1.f,float(seen430));
+                if(r<=threshold){chosen=first+i;r=sat(ratio(r,threshold));}
+                else r=sat(ratio(r-threshold,1.f-threshold));
+            }
+        }
+        sel=emitter430(a,chosen,p,n);
+    }
+    if(chosen<0||!(sel.hi>0.f))return -1;
+    pdf=mul(pdf,.5f*(ratio(sel.hi,hi430)+(lo430>0.f?ratio(sel.lo,lo430):ratio(1.f,float(validCount)))));
+    return ~idx(a,36,8*chosen+3);
+}
+NO Pair nodeWeight(Arena a,int index,V p,V n){
+    Pair none=Pair(0.f,0.f);if(index<0||index>=int(bits(kg(a,41))))return none;
+    int k=int(src[49])+20*index;int count=int(bits(kg(a,k+13)));
+    if(count==0)return none;
+    if(count==1)return emitter430(a,int(bits(kg(a,k+14))),p,n);
+    if((bits(kg(a,k+12))&255u)==8u){
+        V axis430=fetch(a,k+6);
+        float sa,ca;fastPair(kg(a,k+9)+kg(a,k+10),sa,ca);
+        return importance(a.transmission,n,axis430,scale(axis430,-1.f),ca,kg(a,k+9),kg(a,k+10),kg(a,k+11),1.f,1.f);
+    }
+    V hi=fetch(a,k+3),center=scale(add(fetch(a,k),hi),.5f),extent=sub(hi,center),to=sub(center,p);
+    if(!a.transmission&&kg_dot(n,to)+kg_dot(abs3(n),abs3(extent))<=0.f)return none;
+    float l2=kg_dot(to,to),r2=kg_dot(extent,extent),cu=l2<=r2?-1.f:root(1.f-ratio(r2,l2));
+    float kg_distance=mx(root(l2),.5f*root(r2));
+    return importance(a.transmission,n,fetch(a,k+6),safe(to),cu,kg(a,k+9),kg(a,k+10),kg(a,k+11),kg_distance,kg_distance);
+}
+NO int selectLamp(Arena a,V p,V n,float r,inout float pdf){
+    int node=0;pdf=1.f;
+    for(int t=0;t<32;t++){
+        if(node<0||node>=int(bits(kg(a,41))))return -1;
+        int k=int(src[49])+20*node,l=int(bits(kg(a,k+14))),h=int(bits(kg(a,k+15)));
+        int type=int(bits(kg(a,k+12))&255u);
+        if(type==4||type==8)return cluster430(a,p,n,l,int(bits(kg(a,k+13))),r,-1,pdf);
+        if(type!=2)return -1;
+        Pair x=nodeWeight(a,l,p,n),y=nodeWeight(a,h,p,n);if(x.hi+y.hi<=0.f)return -1;
+        float lo=x.lo+y.lo>0.f?ratio(x.lo,x.lo+y.lo):.5f*((x.hi>0.f?1.f:0.f)+(y.hi==0.f?1.f:0.f));
+        float lp=.5f*(lo+ratio(x.hi,x.hi+y.hi)),rp=1.f-lp;node=l;
+        if(rp>0.f){float threshold=ratio(rp,lp+rp);if(r<=threshold){node=h;r=ratio(r,threshold);}else r=ratio(r-threshold,1.f-threshold);}
+        r=sat(r);pdf=mul(pdf,node==l?lp:rp);
+    }
+    return -1;
+}
+
+// SPDX-License-Identifier: Apache-2.0
+DK float unitEdge(float x,float z2){return ratio(x,root(sq(x)+z2));}
+NO bool sampleRect390(Arena a,Shade sd,V rnd,inout Lamp l,int id,bool uniformPick){
+    if(id<0||id>=int(bits(kg(a,38))))return false;
+    int k=int(src[46])+id*28;float invarea=kg(a,k+23);
+    if(int(bits(kg(a,k)))!=3||!(invarea>0.f)||bits(kg(a,k+24))!=0x7f7fffffu)return false;
+    l.id=id;l.object=int(bits(kg(a,k+5)));l.shader=int(bits(kg(a,k+4))&0x003fffffu);
+    l.n=fetch(a,k+20);l.strength=product(fetch(a,k+7),fetch(a,int(src[57])+8*l.shader));
+    l.fac=mul(.31830988618379067f,invarea);
+    V x=fetch(a,k+12),y=fetch(a,k+16),z=kg_cross(x,y),to=sub(fetch(a,k+1),sd.p);if(kg_dot(to,l.n)>0.f)return false;
+    float z0=kg_dot(to,z);if(z0>0.f){z=scale(z,-1.f);z0=-z0;}
+    float cx=kg_dot(to,x),cy=kg_dot(to,y),u=kg(a,k+15),v=kg(a,k+19),z2=sq(z0);
+    float x0=cx-.5f*u,x1=cx+.5f*u,y0=cy-.5f*v,y1=cy+.5f*v;
+    float b0=unitEdge(-y0,z2),b1=unitEdge(x1,z2),b2=unitEdge(y1,z2),b3=unitEdge(-x0,z2);
+    float g0=arc(-mul(b0,b1)),g1=arc(-mul(b1,b2)),g2=arc(-mul(b2,b3)),g3=arc(-mul(b3,b0));
+    float omega=-(g0+g1+g2+g3);float phi390=mul(rnd.x,omega)+g2+g3;V cs=uniformPick?apertureDirection91(phi390):direction(phi390);
+    float fu=cs.y==0.f?0.f:ratio(mul(cs.x,b0)+b2,cs.y);
+    float cu=clamp11(asf((bits(fu)&0x80000000u)|bits(ratio(1.f,root(sq(fu)+sq(b0))))));
+    float xu=mn(x1,mx(x0,ratio(-mul(cu,z0),mx(sinCone(cu),1e-7f))));
+    float d2=sq(xu)+z2,h0=unitEdge(y0,d2),h1=unitEdge(y1,d2);
+    float hv=mix1(h0,h1,rnd.y),h2=sq(hv),yv=h2<1.f-1e-6f?mul(hv,root(ratio(d2,1.f-h2))):y1;
+    l.p=add(add(add(sd.p,scale(x,xu)),scale(y,yv)),scale(z,z0));
+    V diff=sub(l.p,sd.p);l.t=root(kg_dot(diff,diff));l.d=over(diff,l.t);
+    if(omega<1.e-5f||mn(mn(sq(b0),sq(b1)),mn(sq(b2),sq(b3)))>.99999f){
+        float t=root(kg_dot(to,to));l.pdf=ratio(mul(-sq(t),t),mul(mul(z0,u),v));
+    }else l.pdf=ratio(1.f,omega);
+    if(uniformPick){
+        V offset390=sub(l.p,fetch(a,k+1));
+        if(abs32(kg_dot(offset390,x))>mul(.50000011920928955f,u)+1.e-6f||
+           abs32(kg_dot(offset390,y))>mul(.50000011920928955f,v)+1.e-6f)return false;
+    }
+    l.pdf=mul(l.pdf,l.selection);return l.t>0.f&&l.pdf>0.f;
+}
+NO bool sampleLamp(Arena a,Shade sd,V rnd,inout Lamp l){
+    int id=selectLamp(a,sd.p,sd.n,rnd.z,l.selection);
+    return sampleRect390(a,sd,rnd,l,id,false);
+}
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+// Shadow terminator geometry correction in object space from the original vertices and normals.
+DK float vertexLimit(V a,V b,V c,V n,V p){return mx(0.f,kg_dot(sub(a,p),n)+mx(0.f,mx(kg_dot(sub(b,a),n),kg_dot(sub(c,a),n))));}
+NO V shadowStart(Arena a,Ray r,Hit h,Shade sd,V lightD,inout bool skip){
+    skip=true;
+    int obj=h.obj,pr=h.prim,k=int(src[24])+60*obj,flags=idx(a,11,obj);
+    float cutoff=kg(a,k+46);if(cutoff<=0.f||((bits(kg(a,int(src[30])+pr))&0x80000000u)==0u))return sd.p;
+    float nl=kg_dot(sd.n,lightD);V g=nl<0.f?scale(sd.ng,-1.f):sd.ng;nl=abs32(nl);
+    float gl=kg_dot(g,lightD),amount=sat(nl<cutoff?2.f-ratio(gl+nl,cutoff):1.f-ratio(gl,cutoff));
+    if(amount<=0.f)return sd.p;
+    skip=gl>0.f;
+    int tri=3*pr,i0=idx(a,15,tri),i1=idx(a,15,tri+1),i2=idx(a,15,tri+2);
+    int nv=int(bits(kg(a,k+38))),v0,stride;float weight;vertexRange(a,k,h.type,r.time,v0,stride,weight);if(v0<0)return sd.p;
+    V p0=vertex(a,v0+3*i0,stride,weight),p1=vertex(a,v0+3*i1,stride,weight),p2=vertex(a,v0+3*i2,stride,weight);
+    bool corner=(flags&4096)!=0;int pitch=corner?3*int(bits(kg(a,k+39))):nv;
+    int off=int(bits(kg(a,k+42))),delta=0;
+    if(h.type==65){int m=motionAttr(a,k,corner?16:15);if(m==-2147483647)return sd.p;
+        if(r.time<.5f){delta=off-m;off=m;}else delta=m+pitch-off;}
+    if(corner){i0=tri;i1=tri+1;i2=tri+2;}
+    V n0=readNormal(a,off+i0,delta,weight),n1=readNormal(a,off+i1,delta,weight),n2=readNormal(a,off+i2,delta,weight);
+    float u=(1.f-h.u)-h.v,v=h.u,w=h.v;
+    V p=add(add(scale(p0,u),scale(p1,v)),scale(p2,w)),n=add(add(scale(n0,u),scale(n1,v)),scale(n2,w));
+    if((flags&4)==0){
+        Mat mat;if((flags&2)!=0)mat=motion_at(a,r.time,int(src[26])+16*int(bits(kg(a,k+41))));else mat=kg_matrix(a,k);
+        n=dir(mat,n);
+    }
+    float x=kg_dot(sub(n2,n0),sub(p0,p2)),y=kg_dot(sub(n2,n1),sub(p1,p2)),z=kg_dot(sub(n1,n0),sub(p1,p0));
+    float dh=mul(mul(x,u),u-1.f)+mul(mul(x+y+z,u),v)+mul(mul(y,v),v-1.f);
+    float kg_sign=kg_dot(n,g)>0.f?1.f:-1.f;
+    float a0=vertexLimit(p0,p1,p2,scale(n0,kg_sign),p),a1=vertexLimit(p1,p0,p2,scale(n1,kg_sign),p),a2=vertexLimit(p2,p0,p1,scale(n2,kg_sign),p);
+    dh=kg_sign*mx(mn(mn(a0,a1),a2),kg_sign*.5f*dh);
+    return add(sd.p,scale(scale(n,dh),amount));
+}
+
+DK float displace(float p,float n){
+    int off=int(256.f*n);return abs32(p)<.03125f?p+mul(n,1.f/65536.f):asf(bits(p)+U(p<0.f?-off:off));
+}
+NO V correction(Arena a,Ray r,Hit h,Shade sd){
+    int k=int(src[24])+60*h.obj;Probe lp=probe(r.p,r.d);
+    if(((idx(a,11,h.obj)&4)==0))lp=instance(a,r,h.obj);
+    int base,kg_step;float t;vertexRange(a,k,h.type,r.time,base,kg_step,t);if(base<0)return r.p;
+    int vi=h.prim*3;
+    V v0=sub(vertex(a,base+3*idx(a,15,vi),kg_step,t),lp.p),v1=sub(vertex(a,base+3*idx(a,15,vi+1),kg_step,t),lp.p),v2=sub(vertex(a,base+3*idx(a,15,vi+2),kg_step,t),lp.p);
+    float u=zyx(kg_cross(add(v2,v0),sub(v2,v0)),lp.d),v=zyx(kg_cross(add(v0,v1),sub(v0,v1)),lp.d),w=zyx(kg_cross(add(v1,v2),sub(v1,v2)),lp.d);
+    float eps=mul(1.1920928955078125e-7f,abs32(u+v+w));
+    if(mn(u,mn(v,w))>=eps||mx(u,mx(v,w))<=-eps)return r.p;
+    return V(displace(r.p.x,sd.ng.x),displace(r.p.y,sd.ng.y),displace(r.p.z,sd.ng.z));
+}
+NO Ray continuation(Arena a,Ray r,Hit h,Shade sd,Scatter s,Transport v){
+    Ray b=r;b.tmin=0.f;b.tmax=asf(0x7f7fffffu);b.p=sd.p;b.d=norm(s.wo);b.p=correction(a,b,h,sd);
+    b.dP=r.dP+mul(h.t,r.dD);b.dD=r.dD;return b;
+}
+NO float directPDF(Arena a,int id,V p,V n){
+    int emitter=idx(a,37,id);if(emitter<0||emitter>=int(bits(kg(a,42))))return 0.f;
+    U trail=bits(kg(a,int(src[50])+8*emitter+7));int node=0;float pdf=1.f;
+    for(int i=0;i<32;i++){
+        if(node<0||node>=int(bits(kg(a,41))))return 0.f;
+        int k=int(src[49])+20*node,l=int(bits(kg(a,k+14))),r=int(bits(kg(a,k+15)));
+        U nodeType430=bits(kg(a,k+12))&255u;
+        if(nodeType430==4u||nodeType430==8u){
+            int id430=cluster430(a,p,n,l,int(bits(kg(a,k+13))),0.f,emitter,pdf);
+            return id430==id?pdf:0.f;
+        }
+        if(nodeType430!=2u)return 0.f;
+        Pair x=nodeWeight(a,l,p,n),y=nodeWeight(a,r,p,n);if(!(x.hi+y.hi>0.f))return 0.f;
+        float lo=x.lo+y.lo>0.f?ratio(x.lo,x.lo+y.lo):.5f*((x.hi>0.f?1.f:0.f)+(y.hi==0.f?1.f:0.f));
+        float lp=.5f*(lo+ratio(x.hi,x.hi+y.hi));int skip=int(bits(kg(a,k+17))&255u);if(skip>=32)return 0.f;
+        trail>>=skip;bool right=(trail&1u)!=0u;trail>>=1;node=right?r:l;
+        pdf=mul(pdf,right?1.f-lp:lp);if(pdf<=0.f)return 0.f;
+    }
+    return 0.f;
+}
+NO int lampIntersect(Arena a,Ray b,inout float t){
+    int selected=-1;int count=int(bits(kg(a,38)));
+    for(int id=0;id<count;id++){
+        int k=int(src[46])+28*id;V n=fetch(a,k+20),c=fetch(a,k+1);float dn=kg_dot(b.d,n);
+        if(dn>=0.f||((bits(kg(a,k+4))&0x10000000u)==0u))continue;
+        float at=ratio(kg_dot(c,n)-kg_dot(b.p,n),dn);if(!(at>b.tmin&&at<t))continue;
+        V pos=sub(add(b.p,scale(b.d,at)),c);
+        if(abs32(kg_dot(pos,over(fetch(a,k+12),kg(a,k+15))))>.5f||abs32(kg_dot(pos,over(fetch(a,k+16),kg(a,k+19))))>.5f)continue;
+        t=at;selected=id;
+    }
+    return selected;
+}
+NO float rectanglePDF(Arena a,int id,V p){
+    int k=int(src[46])+28*id;V to=sub(fetch(a,k+1),p),x=fetch(a,k+12),y=fetch(a,k+16);
+    float z0=-abs32(kg_dot(to,kg_cross(x,y))),z2=sq(z0),u=kg(a,k+15),v=kg(a,k+19),cx=kg_dot(to,x),cy=kg_dot(to,y);
+    float b0=unitEdge(.5f*v-cy,z2),b1=unitEdge(cx+.5f*u,z2),b2=unitEdge(cy+.5f*v,z2),b3=unitEdge(.5f*u-cx,z2);
+    float omega=-(arc(-mul(b0,b1))+arc(-mul(b1,b2))+arc(-mul(b2,b3))+arc(-mul(b3,b0)));
+    if(omega<1.e-5f||mn(mn(sq(b0),sq(b1)),mn(sq(b2),sq(b3)))>.99999f){float t=root(kg_dot(to,to));return ratio(mul(-sq(t),t),mul(mul(z0,u),v));}
+    return ratio(1.f,omega);
+}
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+// Film contribution including indirect clamping after multiple importance sampling.
+DK V filmAdd(Arena a,V c,int bounce){
+    float limit=kg(a,bounce>0?546:545),v=abs32(c.x)+abs32(c.y)+abs32(c.z);
+    return v>limit?scale(c,ratio(limit,v)):c;
+}
+
+NO V forwardLights(Arena a,Ray b,V n,float maxT,V weight,float pdf,bool glossy,inout int first,inout int count,int depth){
+    V sum=splat(0.f);first=-1;count=0;
+    for(int kg_step=0;kg_step<12;kg_step++){
+        float dist=maxT;int id=lampIntersect(a,b,dist);if(id<0)break;
+        if(first<0)first=id;count++;b.tmin=asf(bits(dist)+1u);
+        int k=int(src[46])+28*id;U shader=bits(kg(a,k+4));
+        if((shader&(glossy?67108864u:134217728u))!=0u)continue;
+        float nee=mul(rectanglePDF(a,id,b.p),directPDF(a,id,b.p,n));
+        float mis=ratio(sq(pdf),sq(pdf)+sq(nee));V strength=product(fetch(a,k+7),fetch(a,int(src[57])+8*int(shader&0x003fffffu)));
+        V value=scale(strength,mul(.31830988618379067f,abs32(kg(a,k+23))));
+        sum=add(sum,filmAdd(a,scale(product(weight,value),mis),depth));
+    }
+    return sum;
+}
+
+// Cycles 5.1.2 kernel/closure/bsdf_diffuse.h, kernel/light/point.h,
+// kernel/sample/mapping.h. Also includes kernel/svm/checker.h.
+// The original SVM remains in device memory. Both colors and scale are read at
+// the intersection, including secondary intersections. The scene binder checks
+// the register layout and operands for this geometry/texture/closure sequence.
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+// Cycles 5.1.2 kernel/svm/noisetex.h, fractal_noise.h and noise.h.
+// The offsets are hash_float2_to_float(seed,axis), evaluated at build time
+// using the same unsigned 32-bit finalizer. Avoid per-path offset hashing.
+DK V random311(int seed311){
+    V shift311=splat(0.f);
+    if(seed311==0){shift311.x=asf(0x433a0802u);shift311.y=asf(0x42e5e973u);shift311.z=asf(0x431a728fu);}
+    if(seed311==1){shift311.x=asf(0x4347d70au);shift311.y=asf(0x43224ae7u);shift311.z=asf(0x431a0c59u);}
+    if(seed311==2){shift311.x=asf(0x42df4487u);shift311.y=asf(0x431d5e91u);shift311.z=asf(0x4347168eu);}
+    if(seed311==3){shift311.x=asf(0x432571feu);shift311.y=asf(0x4322c4aau);shift311.z=asf(0x4341688du);}
+    if(seed311==4){shift311.x=asf(0x431b94b7u);shift311.y=asf(0x43312796u);shift311.z=asf(0x430a23d9u);}
+    if(seed311==5){shift311.x=asf(0x433cda92u);shift311.y=asf(0x4304ad7du);shift311.z=asf(0x43220d5au);}
+    return shift311;
+}
+// fmod(x,100000) without a potentially overflowing float-to-int cast.
+// Large binary32 values are integers. Reduce their significand then shift.
+DK float repeat311(float x){
+    float a311=abs32(x);
+    if(a311<100000.f)return x;
+    U raw311=bits(a311);
+    int e311=int(raw311>>23)-150;
+    float z311=0.f;
+    if(e311<0)z311=a311-float((int(a311)/100000)*100000);
+    else{
+        U r311=((raw311&0x7fffffu)|0x800000u)%100000u;
+        for(int j311=0;j311<e311;++j311){
+            r311+=r311;
+            if(r311>=100000u)r311-=100000u;
+        }
+        z311=float(int(r311));
+    }
+    return (x<0.f?-z311:z311)+(a311>=1000000.f?.5f:0.f);
+}
+NO float snoise311(V p311){
+    if(!((bits(p311.x)&0x7f800000u)!=0x7f800000u&&
+         (bits(p311.y)&0x7f800000u)!=0x7f800000u&&
+         (bits(p311.z)&0x7f800000u)!=0x7f800000u))return asf(0x7fc00000u);
+    float x311=repeat311(p311.x),y311=repeat311(p311.y),z311=repeat311(p311.z);
+    return noise_scale3(perlin_3d(x311,y311,z311));
+}
+// SPDX-License-Identifier: Apache-2.0
+// From Cycles kernel/svm/noise.h. Fold adjacent corners in x, y, z, w order.
+DK float latticeGrad326(int dim326,U code326,float x,float y,float z,float w){
+    int h=int(code326&31u);
+    if(dim326==1)return mul(negate_if(float(1+(h&7)),h&8),x);
+    if(dim326==2){
+        h=h&7;
+        return negate_if(h<4?x:y,h&1)+negate_if(mul(2.f,h<4?y:x),h&2);
+    }
+    return negate_if(h<24?x:y,h&1)+negate_if(h<16?y:z,h&2)+negate_if(h<8?z:w,h&4);
+}
+NO float other326(int dim326,float x,float y,float z,float w){
+    int ix=int(scalar_floor(x)),iy=int(scalar_floor(y)),iz=int(scalar_floor(z)),iw=int(scalar_floor(w));
+    float fx=x-float(ix),fy=y-float(iy),fz=z-float(iz),fw=w-float(iw);
+    float ux=fade(fx),uy=fade(fy),uz=fade(fz),uw=fade(fw);
+    float lastX=0.f,lastY=0.f,lastZ=0.f,lastW=0.f,answer=0.f;
+    int total326=(dim326==1?2:(dim326==2?4:16));
+    
+    for(int i326=0;i326<total326;++i326){
+        int a326=i326&1,b326=(i326>>1)&1,c326=(i326>>2)&1,d326=(i326>>3)&1;
+        U code326=lattice326(dim326,ix+a326,iy+b326,iz+c326,iw+d326);
+        float v326=latticeGrad326(dim326,code326,fx-float(a326),fy-float(b326),fz-float(c326),fw-float(d326));
+        if(a326==0)lastX=v326;
+        else{
+            answer=interp(lastX,v326,ux);
+            if(b326==0)lastY=answer;
+            else{
+                answer=interp(lastY,answer,uy);
+                if(c326==0)lastZ=answer;
+                else{
+                    answer=interp(lastZ,answer,uz);
+                    if(d326==0)lastW=answer;
+                    else answer=interp(lastW,answer,uw);
+                }
+            }
+        }
+    }
+    return mul(answer,dim326==1?.25f:(dim326==2?.6616f:.8344f));
+}
+DK float seed326(int dim326,int seed326v){
+    if(dim326==1&&seed326v==0)return asf(0x431e3e1au);
+    if(dim326==1&&seed326v==1)return asf(0x42e5ac0fu);
+    if(dim326==1&&seed326v==2)return asf(0x433c7d1bu);
+    if(dim326==4&&seed326v==0)return asf(0x430e8142u);
+    if(dim326==4&&seed326v==1)return asf(0x430e4481u);
+    if(dim326==4&&seed326v==2)return asf(0x43326fa7u);
+    if(dim326==4&&seed326v==3)return asf(0x43114169u);
+    if(dim326==4&&seed326v==4)return asf(0x43342f8cu);
+    if(dim326==4&&seed326v==5)return asf(0x433944a6u);
+    return 0.f;
+}
+NO float sample326(int dim326,V p326,float w326){
+    if(dim326==3)return snoise311(p326);
+    if(dim326==1){p326=splat(0.f);p326.x=w326;w326=0.f;}
+    if(dim326==2){p326.z=0.f;w326=0.f;}
+    if((bits(p326.x)&0x7f800000u)==0x7f800000u||(bits(p326.y)&0x7f800000u)==0x7f800000u||
+       (bits(p326.z)&0x7f800000u)==0x7f800000u||(bits(w326)&0x7f800000u)==0x7f800000u)return asf(0x7fc00000u);
+    return other326(dim326,repeat311(p326.x),repeat311(p326.y),repeat311(p326.z),repeat311(w326));
+}
+NO float shift326(int dim326,V p326,float w326,int seed326v){
+    return sample326(dim326,add(p326,random311(seed326v)),w326+seed326(dim326,seed326v));
+}
+NO float fractal311(V p311,float w326,int dim326,int style311,float detail311,float rough311,float lac311,float offset311,float gain311,bool norm311){
+    int whole311=int(detail311);
+    float rem311=detail311-float(whole311);
+    float amp311=1.f,freq311=1.f,max311=0.f,prev311=0.f,weight311=1.f;
+    float acc311=style311==0?1.f:0.f;
+    int end311=whole311+int(rem311>0.f&&style311!=3);
+    
+    for(int j311=0;j311<=end311;++j311){
+        if(style311==2&&weight311<=.001f)break;
+        bool part311=j311>whole311;
+        V coord311=p311;
+        if(style311==1)coord311=scale(p311,freq311);
+        float sample311=sample326(dim326,coord311,style311==1?mul(w326,freq311):w326);
+        if((bits(sample311)&0x7f800000u)==0x7f800000u)return sample311;
+        if(style311==1){
+            float sum311=acc311+mul(sample311,amp311);
+            if(part311){
+                float a311=norm311?ratio(mul(.5f,acc311),max311)+.5f:acc311;
+                float b311=norm311?ratio(mul(.5f,sum311),max311+amp311)+.5f:sum311;
+                return interp(a311,b311,rem311);
+            }
+            acc311=sum311;max311+=amp311;
+            freq311=mul(freq311,lac311);
+        }else if(style311==0){
+            acc311=mul(acc311,mul(part311?mul(rem311,amp311):amp311,sample311)+1.f);
+        }else if(style311==2){
+            weight311=mn(weight311,1.f);
+            float sig311=mul(sample311+offset311,amp311);
+            acc311+=mul(part311?mul(rem311,weight311):weight311,sig311);
+            weight311=mul(weight311,mul(gain311,sig311));
+        }else if(style311==3){
+            float sig311=offset311-abs32(sample311);
+            prev311=mul(mul(sig311,sig311),j311==0?1.f:sat(mul(prev311,gain311)));
+            acc311+=mul(prev311,amp311);
+        }else{
+            if(j311==0)acc311=offset311+sample311;
+            else{
+                float inc311=mul(mul(sample311+offset311,amp311),acc311);
+                acc311+=part311?mul(rem311,inc311):inc311;
+            }
+        }
+        amp311=mul(amp311,rough311);
+        if(style311!=1){p311=scale(p311,lac311);w326=mul(w326,lac311);}
+    }
+    return style311==1&&norm311?ratio(mul(.5f,acc311),max311)+.5f:acc311;
+}
+NO V texture311(V p311,float w326,int dim326,int style311,float detail311,float rough311,float lac311,float offset311,float gain311,float distort311,bool norm311,bool color311){
+    if(distort311!=0.f){
+        V warp311=splat(0.f);
+        if(dim326>1){
+            warp311.x=shift326(dim326,p311,w326,0);
+            warp311.y=shift326(dim326,p311,w326,1);
+            if(dim326>=3)warp311.z=shift326(dim326,p311,w326,2);
+        }
+        if(dim326==1||dim326==4)w326+=mul(shift326(dim326,p311,w326,dim326-1),distort311);
+        p311=add(p311,scale(warp311,distort311));
+    }
+    V out311=splat(0.f);
+    
+    for(int channel311=0;channel311<(color311?3:1);channel311++){
+        V v311=p311;
+        float ww326=w326;
+        if(channel311!=0){
+            int seed326v=dim326+channel311-1;
+            v311=add(v311,random311(seed326v));
+            ww326+=seed326(dim326,seed326v);
+        }
+        float n311=fractal311(v311,ww326,dim326,style311,detail311,rough311,lac311,offset311,gain311,norm311);
+        if(channel311==0)out311.x=n311;
+        else if(channel311==1)out311.y=n311;
+        else out311.z=n311;
+    }
+    return out311;
+}
+DK int checkerOdd(float x){
+    float v=mul(x+0.000001f,0.999999f);
+    return int(abs32(scalar_floor(v)))&1;
+}
+
+// Cycles 5.1.2 kernel/closure/alloc.h, kernel/integrator/surface_shader.h
+// Copyright Blender Foundation contributors, Apache-2.0. Negative sigma
+// denotes Translucent. Keep color input separate from the weighted RGB.
+struct Part368{V tint,albedo,n;float sigma,sw;};
+
+// The non-matte shader interpreter and this path are mutually exclusive.
+// Only scratch words 0..29 and spare words 14..49 are used. The BVH stack,
+// 14 film words, SSBO stride and the other path's layout stay unchanged.
+struct Surface368{int count;bool hasT;};
+#define EXTRA368 pathData[gl_GlobalInvocationID.x].reserved
+DK void append368(inout Surface368 bank,Part368 piece){
+    int slot=bank.count++;
+    int i=slot*5,k=14+slot*6;
+    QSTATE.nodes[i]=piece.tint.x;QSTATE.nodes[i+1]=piece.tint.y;QSTATE.nodes[i+2]=piece.tint.z;
+    QSTATE.nodes[i+3]=piece.sigma;QSTATE.nodes[i+4]=piece.sw;
+    EXTRA368[k]=piece.albedo.x;EXTRA368[k+1]=piece.albedo.y;EXTRA368[k+2]=piece.albedo.z;
+    EXTRA368[k+3]=piece.n.x;EXTRA368[k+4]=piece.n.y;EXTRA368[k+5]=piece.n.z;
+}
+DK Part368 read368(Surface368 bank,int slot){
+    int i=slot*5,k=14+slot*6;
+    return Part368(V(QSTATE.nodes[i],QSTATE.nodes[i+1],QSTATE.nodes[i+2]),
+                   V(EXTRA368[k],EXTRA368[k+1],EXTRA368[k+2]),
+                   V(EXTRA368[k+3],EXTRA368[k+4],EXTRA368[k+5]),
+                   QSTATE.nodes[i+3],QSTATE.nodes[i+4]);
+}
+#undef EXTRA368
+NO bool execute117(Arena a,Ray r,Hit h,Shade sd,out Surface368 bank){
+    bank.count=0;bank.hasT=false;
+    int pc=sd.offset,end=idx(a,41,4*sd.shader+2);
+    if(pc<=0||end<=pc||end>int(bits(kg(a,48)))||end>0x1fffffff)return false;
+#define WORD117(k) idx(a,41,(k))
+#define BYTE117(x,k) int(((x)>>(8*(k)))&255u)
+// SPDX-FileCopyrightText: 2011-2026 Blender Foundation contributors
+// SPDX-License-Identifier: Apache-2.0
+// Cycles 5.1.2 SVM stack machine. Read original uint4 records. Generated into
+// two device programs and one structural validator. Lines marked @ are device
+// computations and are absent from the upload-side verifier.
+#define RG117_OK(k) (U(k)<255u && (init117[(k)>>5]&(1u<<((k)&31)))!=0u)
+#define RG117_VEC(k) (U(k)<253u && RG117_OK(k) && RG117_OK((k)+1) && RG117_OK((k)+2))
+#define RG117_BIT(k) init117[(k)>>5]|=(1u<<((k)&31))
+#define RG117_MARK(k) RG117_BIT(k);RG117_BIT((k)+1);RG117_BIT((k)+2)
+#define RG117_FIN(x) ((U(x)&0x7f800000u)!=0x7f800000u)
+#define RG117_READ(k,v) v.x=reg117[k];v.y=reg117[(k)+1];v.z=reg117[(k)+2]
+#define RG117_WRITE(k,v) reg117[k]=v.x;reg117[(k)+1]=v.y;reg117[(k)+2]=v.z
+#define RG117_VFIN(v) (RG117_FIN(bits(v.x))&&RG117_FIN(bits(v.y))&&RG117_FIN(bits(v.z)))
+    U init117[8];
+    for(int k=0;k<8;k++)init117[k]=0u;
+    float reg117[255];
+    V tint=splat(0.f);
+    bool weighted=false;
+    // Every instruction advances pc. Multi-record instructions check both
+    // records before reading the payload. 255 is SVM_STACK_INVALID.
+    while(pc<end){
+        int q=pc*4;
+        int op=WORD117(q);
+        U y=U(WORD117(q+1)),z=U(WORD117(q+2)),w=U(WORD117(q+3));
+        ++pc;
+        if(op==0){
+            return pc==end&&!weighted;
+        }else if(op==8){
+            int fac368=BYTE117(y,0),base368=BYTE117(y,1),left368=BYTE117(y,2),right368=BYTE117(y,3);
+            if(z!=0u||w!=0u||!RG117_OK(fac368)||(base368!=255&&!RG117_OK(base368))||
+               left368==right368)return false;
+
+            float src368=reg117[fac368],prior368=base368==255?1.f:reg117[base368];
+            if(!RG117_FIN(bits(src368))||!RG117_FIN(bits(prior368)))return false;
+            float f368=sat(src368);
+            if(left368!=255)reg117[left368]=mul(prior368,1.f-f368);
+            if(right368!=255)reg117[right368]=mul(prior368,f368);
+
+            if(left368!=255){RG117_BIT(left368);}
+            if(right368!=255){RG117_BIT(right368);}
+        }else if(op==9||op==10){
+            if(weighted||y==0u||y>=U(end-pc)||z>=255u||!RG117_OK(int(z))||w!=0u)return false;
+            // The two shader inputs in this route are always connected.
+            // NODE_JUMP_IF_ONE must land at the other arm of this mix.
+            if(op==10&&(WORD117(4*(pc+int(y)))!=9||U(WORD117(4*(pc+int(y))+2))!=z))return false;
+
+            float gate368=reg117[int(z)];
+            if(!RG117_FIN(bits(gate368)))return false;
+            if(op==9?gate368<=0.f:gate368>=1.f)pc+=int(y);
+        }else if(op==11){
+            if(y>5u||y==2u||z>252u||w!=0u)return false;
+            int dest=int(z);
+            V v=sd.p;
+            if(y==1u)v=sd.n;
+            if(y==3u)v=scale(r.d,-1.f);
+            if(y==4u)v=sd.ng;
+            if(y==5u){v.x=1.f-h.u-h.v;v.y=h.u;v.z=0.f;}
+            RG117_WRITE(dest,v);
+            RG117_MARK(dest);
+        }else if(op==5){
+            if(!RG117_FIN(y)||!RG117_FIN(z)||!RG117_FIN(w))return false;
+            tint.x=asf(y);tint.y=asf(z);tint.z=asf(w);
+            weighted=true;
+        }else if(op==6){
+            if(!RG117_VEC(int(y))||z!=0u||w!=0u)return false;
+            RG117_READ(int(y),tint);
+            weighted=true;
+        }else if(op==14){
+            if(z>=255u||w!=0u||!RG117_FIN(y))return false;
+            reg117[int(z)]=asf(y);
+            RG117_BIT(int(z));
+        }else if(op==15){
+            if(y>252u||z!=0u||w!=0u||pc>=end||WORD117(q+4)!=15)return false;
+            int dest=int(y);
+            U vx=U(WORD117(q+5)),vy=U(WORD117(q+6)),vz=U(WORD117(q+7));
+            if(!RG117_FIN(vx)||!RG117_FIN(vy)||!RG117_FIN(vz))return false;
+            reg117[dest]=asf(vx);reg117[dest+1]=asf(vy);reg117[dest+2]=asf(vz);
+            RG117_MARK(dest);
+            ++pc;
+        }else if(op==45){
+            // Cycles NODE_RGB_RAMP. One length record followed by the RGBA lookup table.
+            int src165=BYTE117(y,0),rgb165=BYTE117(y,1),alpha165=BYTE117(y,2);
+            if(!RG117_OK(src165)||z>1u||w!=0u||(y>>24)!=0u||
+               (rgb165!=255&&rgb165>252)||(rgb165==255&&alpha165==255)||
+               (rgb165!=255&&alpha165>=rgb165&&alpha165<rgb165+3)||pc>=end)return false;
+            int count165=WORD117(q+4);
+            if(count165<1||count165>257||count165>end-pc-1)return false;
+            float f165=reg117[src165];
+            if(!RG117_FIN(bits(f165)))return false;
+            f165=mul(sat(f165),float(count165-1));
+            int slot165=int(f165);
+            float t165=f165-float(slot165);
+            if(slot165<0||slot165>=count165)return false;
+            int begin165=q+8+slot165*4;
+            for(int ch165=0;ch165<4;ch165++){
+                float ca165=asf(U(WORD117(begin165+ch165)));
+                if(z!=0u&&t165>0.f){
+                    if(slot165+1>=count165)return false;
+                    float cb165=asf(U(WORD117(begin165+4+ch165)));
+                    ca165=mul(1.f-t165,ca165)+mul(t165,cb165);
+                }
+                if(!RG117_FIN(bits(ca165)))return false;
+                if(ch165==3){if(alpha165!=255)reg117[alpha165]=ca165;}
+                else if(rgb165!=255)reg117[rgb165+ch165]=ca165;
+            }
+            if(rgb165!=255){RG117_MARK(rgb165);}
+            if(alpha165!=255){RG117_BIT(alpha165);}
+            pc+=1+count165;
+        }else if(op==59){
+            int kind=BYTE117(y,0),co=BYTE117(y,1),fac=BYTE117(y,2),dest=BYTE117(y,3);
+            if(kind>6||z!=0u||w!=0u||!RG117_VEC(co)||(dest!=255&&dest>252))return false;
+            V pos149;RG117_READ(co,pos149);
+            float gx=pos149.x,gy=pos149.y,gz=pos149.z;
+            if(!(RG117_FIN(bits(gx))&&RG117_FIN(bits(gy))&&RG117_FIN(bits(gz))))return false;
+            float value149=gx;
+            if(kind==1){
+                float t=mx(gx,0.f);value149=mul(t,t);
+            }else if(kind==2){
+                float t=sat(gx),sq=mul(t,t);value149=mul(3.f,sq)-mul(mul(2.f,sq),t);
+            }else if(kind==3){
+                value149=mul(gx+gy,.5f);
+            }else if(kind==4){
+                // Reduce atan2 to a short odd polynomial for |t| <= tan(pi/8).
+                // Both zero signs matter at the branch cut and at the origin.
+                float ax=abs32(gx),ay=abs32(gy),big=mx(ax,ay);
+                float t=big>0.f?ratio(mn(ax,ay),big):0.f;
+                bool rotate149=t>.41421356237309505f;
+                if(rotate149)t=ratio(t-1.f,t+1.f);
+                float u=mul(t,t);
+                float p149=1.f/17.f;
+                p149=mul(p149,u)-1.f/15.f;p149=mul(p149,u)+1.f/13.f;
+                p149=mul(p149,u)-1.f/11.f;p149=mul(p149,u)+1.f/9.f;
+                p149=mul(p149,u)-1.f/7.f;p149=mul(p149,u)+1.f/5.f;
+                p149=mul(p149,u)-1.f/3.f;
+                float angle149=t+mul(mul(t,u),p149);
+                if(rotate149)angle149+=.7853981633974483f;
+                if(ay>ax)angle149=1.5707963267948966f-angle149;
+                if((bits(gx)&0x80000000u)!=0u)angle149=3.141592653589793f-angle149;
+                if((bits(gy)&0x80000000u)!=0u)angle149=-angle149;
+                value149=ratio(angle149,6.283185307179586f)+.5f;
+            }else if(kind>=5){
+                float sq=mul(gx,gx)+mul(gy,gy)+mul(gz,gz);
+                float t=sq>=1.f?0.f:mx(.999999f-root(sq),0.f);
+                value149=kind==5?mul(t,t):t;
+            }
+            value149=sat(value149);
+            if(fac!=255){
+                reg117[fac]=value149;
+                RG117_BIT(fac);
+            }
+            if(dest!=255){
+                V grey149=splat(value149);RG117_WRITE(dest,grey149);
+                RG117_MARK(dest);
+            }
+        }else if(op==25){
+            int co311=BYTE117(y,0),fac311=BYTE117(w,1),dst311=BYTE117(w,2);
+            if(end-pc<3||!RG117_VEC(co311)||(y>>16)!=0xffffu||z!=0xffffffffu||
+               (w&0xff0000ffu)!=255u||(dst311==255&&fac311==255)||(dst311!=255&&dst311>252)||
+               (dst311!=255&&fac311>=dst311&&fac311<dst311+3))return false;
+            int shape311=WORD117(q+12),mode311=WORD117(q+13),normal311=WORD117(q+14);
+            int wi326=BYTE117(y,1);
+            if(wi326!=255&&((shape311!=1&&shape311!=4)||!RG117_OK(wi326)))return false;
+            if(shape311<1||shape311>4||U(mode311)>4u||U(normal311)>1u||WORD117(q+15)!=255)return false;
+            for(int j311=4;j311<=11;++j311)if(!RG117_FIN(WORD117(q+j311)))return false;
+            V xyz311;RG117_READ(co311,xyz311);
+            float scale311=asf(U(WORD117(q+5)));
+            float detail311=mn(15.f,mx(asf(U(WORD117(q+6))),0.f));
+            float rough311=mx(asf(U(WORD117(q+7))),0.f);
+            float w326=wi326==255?asf(U(WORD117(q+4))):reg117[wi326];
+            V tex311=texture311(scale(xyz311,scale311),mul(w326,scale311),shape311,mode311,detail311,rough311,
+                asf(U(WORD117(q+8))),asf(U(WORD117(q+9))),asf(U(WORD117(q+10))),
+                asf(U(WORD117(q+11))),normal311!=0,dst311!=255);
+            if(!RG117_VFIN(tex311))return false;
+            if(fac311!=255)reg117[fac311]=tex311.x;
+            if(dst311!=255){RG117_WRITE(dst311,tex311);}
+            if(fac311!=255){RG117_BIT(fac311);}
+            if(dst311!=255){RG117_MARK(dst311);}
+            pc+=3;
+        }else if(op==64){
+            int co=BYTE117(y,0),lo=BYTE117(y,1),hi=BYTE117(y,2),gain=BYTE117(y,3);
+            int dest=BYTE117(z,0),fac=BYTE117(z,1);
+            if((z>>16)!=0u||!RG117_VEC(co)||!RG117_VEC(lo)||!RG117_VEC(hi)||
+               (gain==255?!RG117_FIN(w):!RG117_OK(gain))||(dest!=255&&dest>252))return false;
+            V xyz;RG117_READ(co,xyz);
+            xyz=scale(xyz,gain==255?asf(w):reg117[gain]);
+            if(!(abs32(xyz.x)<2147483648.f&&abs32(xyz.y)<2147483648.f&&abs32(xyz.z)<2147483648.f))return false;
+            bool first=(checkerOdd(xyz.x)==checkerOdd(xyz.y))==(checkerOdd(xyz.z)!=0);
+            int chosen=first?lo:hi;
+            V col;RG117_READ(chosen,col);
+            if(dest!=255){
+                RG117_WRITE(dest,col);
+                RG117_MARK(dest);
+            }
+            if(fac!=255){
+                reg117[fac]=first?1.f:0.f;
+                RG117_BIT(fac);
+            }
+        }else if(op==43){
+            int ia=BYTE117(z,0),ib=BYTE117(z,1),ic=BYTE117(z,2);
+            if(w>=255u||(z>>24)!=0u||!RG117_OK(ia)||!RG117_OK(ib)||!RG117_OK(ic)||
+               !(y<=3u||(y>=12u&&y<=16u)||y==18u||y==36u||(y>=20u&&y<=22u)||y==25u||y==27u||y==28u||y==32u||y==35u))return false;
+            float va=reg117[ia],vb=reg117[ib],vc=reg117[ic],res=0.f;
+            if(y==0u)res=va+vb;
+            if(y==1u)res=va-vb;
+            if(y==2u)res=mul(va,vb);
+            if(y==3u)res=vb==0.f?0.f:ratio(va,vb);
+            if(y==12u)res=mn(va,vb);
+            if(y==13u)res=mx(va,vb);
+            if(y==15u)res=va<vb?1.f:0.f;
+            if(y==16u)res=va>vb?1.f:0.f;
+            if(y==18u)res=abs32(va);
+            if(y==36u)res=mul(va,vb)+vc;
+            if(y==14u||(y>=20u&&y<=22u)||y==25u||y==27u||y==28u||y==32u||y==35u)res=scalar280(y,va,vb,vc);
+            if(!RG117_FIN(bits(res)))return false;
+            reg117[int(w)]=res;
+            RG117_BIT(int(w));
+        }else if(op==44){
+            int ia=BYTE117(z,0),ib=BYTE117(z,1),ip=BYTE117(z,2);
+            int fv=BYTE117(w,0),dest=BYTE117(w,1);
+            if((z>>24)!=0u||(w>>16)!=0u||!RG117_VEC(ia)||!RG117_VEC(ib)||!RG117_OK(ip))return false;
+            if(y==7u){
+                if(fv==255||dest!=255)return false;
+                V va,vb;RG117_READ(ia,va);RG117_READ(ib,vb);
+                float res=kg_dot(va,vb);
+                if(!RG117_FIN(bits(res)))return false;
+                reg117[fv]=res;
+                RG117_BIT(fv);
+            }else{
+                if(dest>252||fv!=255||!(y<=2u||y==4u||y==10u))return false;
+                V va,vb;RG117_READ(ia,va);RG117_READ(ib,vb);
+                V v=add(va,vb);
+                if(y==1u)v=sub(va,vb);
+                if(y==2u)v=product(va,vb);
+                if(y==4u)v=kg_cross(va,vb);
+                if(y==10u)v=scale(va,reg117[ip]);
+                if(!RG117_VFIN(v))return false;
+                RG117_WRITE(dest,v);
+                RG117_MARK(dest);
+            }
+        }else if(op==2&&(y&255u)==40u){
+            // PrincipledBsdfNode::compile, Cycles 5.1.2. Keep all four SVM records.
+            if(end-pc!=4||bank.count!=0||weighted||y!=0xffffff28u||
+               z<0x3f8147aeu||z>0x40800000u||w<0x3d0f5c29u||w>0x3f800000u)return false;
+            int no400=WORD117(q+4);
+            U pin400=U(WORD117(q+5));
+            int base400=BYTE117(pin400,0),metal400=BYTE117(pin400,1);
+            if((no400!=255&&!RG117_VEC(no400))||(base400!=255&&!RG117_VEC(base400))||
+               (metal400!=255&&!RG117_OK(metal400))||BYTE117(pin400,2)!=255||
+               (BYTE117(pin400,3)!=255&&BYTE117(pin400,3)!=no400)||
+               U(WORD117(q+6))!=0xffffff18u||WORD117(q+7)!=-1||WORD117(q+8)!=-1||
+               (U(WORD117(q+9))&0xffffffu)!=0xffffffu||WORD117(q+10)!=-1||
+               WORD117(q+11)!=-1||WORD117(q+12)!=255||
+               !RG117_FIN(U(WORD117(q+13)))||!RG117_FIN(U(WORD117(q+14)))||!RG117_FIN(U(WORD117(q+15))))return false;
+            pc+=3;
+
+            // One opaque Principled BSDF. Store its parameters in the existing
+            // closure slot. No structural changes to the GPU path queue.
+            V baseV,nv=sd.n;
+            baseV.x=asf(U(WORD117(q+13)));baseV.y=asf(U(WORD117(q+14)));baseV.z=asf(U(WORD117(q+15)));
+            if(base400!=255){RG117_READ(base400,baseV);}
+            if(no400!=255){RG117_READ(no400,nv);}
+            float metal=metal400==255?0.f:reg117[metal400];
+            if(!RG117_VFIN(baseV)||!RG117_VFIN(nv)||!RG117_FIN(bits(metal)))return false;
+            Part368 piece;piece.tint.x=asf(w);piece.tint.y=asf(z);piece.tint.z=sat(metal);
+            piece.albedo.x=mx(baseV.x,0.f);piece.albedo.y=mx(baseV.y,0.f);piece.albedo.z=mx(baseV.z,0.f);
+            piece.n=fallback(nv,sd.n);piece.sigma=-2.f;piece.sw=1.f;
+            append368(bank,piece);
+        }else if(op==2){
+            // TranslucentBsdfNode uses a weight and a normal, no extra color or roughness.
+            bool thin352=(y&0xffffffu)==0xffff08u;
+            int mix368=BYTE117(y,3);
+            if(!weighted||end-pc<2||(!thin352&&(y&0xff00ffu)!=0xff0002u)||
+               (thin352&&z!=0u)||w!=0u||(mix368!=255&&!RG117_OK(mix368)))return false;
+            weighted=false;
+            ++pc;
+            int rough=BYTE117(y,1);
+            if(rough==255){if(z>0x3f800000u&&z!=0x80000000u)return false;}
+            else if(!RG117_OK(rough))return false;
+            int no=WORD117(q+4),rgb=WORD117(q+5);
+            if((no!=255&&!RG117_VEC(no))||(thin352?rgb!=255:!RG117_VEC(rgb))||WORD117(q+6)!=255||WORD117(q+7)!=255)return false;
+            float factor368=mix368==255?1.f:reg117[mix368];
+            if(!RG117_FIN(bits(factor368)))return false;
+            if(factor368==0.f)continue;
+            tint=scale(tint,factor368);
+            V color,albedo,closureN;
+            float sigma=rough==255?asf(z):reg117[rough];
+            if(!RG117_FIN(bits(sigma)))return false;
+            sigma=sat(sigma);
+            if(sigma<1.e-5f)sigma=0.f;
+            V baseTint=tint;
+            if(!thin352){RG117_READ(rgb,baseTint);}
+            albedo.x=sat(baseTint.x);albedo.y=sat(baseTint.y);albedo.z=sat(baseTint.z);
+            V n=sd.n;
+            if(no!=255){RG117_READ(no,n);}
+            closureN=fallback(n,sd.n);
+            if(thin352&&(idx(a,42,8*sd.shader+4)&32768)!=0)
+                closureN=validN(closureN,sd.ng,scale(r.d,-1.f));
+            if(!RG117_VFIN(tint))return false;
+            color.x=mx(tint.x,0.f);color.y=mx(tint.y,0.f);color.z=mx(tint.z,0.f);
+            float sw=mul(color.x+color.y+color.z,1.f/3.f);
+            if(!RG117_VFIN(closureN)||!RG117_FIN(bits(sw))||!RG117_VFIN(baseTint))return false;
+            if(sw<1.e-5f)continue;
+            if(bank.count>=6)return false;
+            Part368 piece;piece.tint=color;piece.albedo=albedo;piece.n=closureN;
+            piece.sigma=thin352?-1.f:sigma;piece.sw=sw;
+            append368(bank,piece);
+            if(thin352)bank.hasT=true;
+        }else return false;
+    }
+#undef RG117_OK
+#undef RG117_VEC
+#undef RG117_BIT
+#undef RG117_MARK
+#undef RG117_FIN
+#undef RG117_READ
+#undef RG117_WRITE
+#undef RG117_VFIN
+#undef WORD117
+#undef BYTE117
+    return false;
+}
+// DUO_ROUGH99. Adapted from Cycles 5.1.2 kernel/closure/bsdf_oren_nayar.h
+// Copyright 2011-2022 Blender Foundation. Apache-2.0.
+NO float angle99(float x){
+    bool halfAngle=x>.5f;
+    float y=halfAngle?root(mx(0.f,mul(.5f,1.f-x))):x;
+    float z=sq(y);
+    float t=mul(y,1.0000000000000000e+00f+mul(z,1.6666666666666666e-01f+mul(z,7.4999999999999997e-02f+mul(z,4.4642857142857144e-02f+mul(z,3.0381944444444444e-02f+mul(z,2.2372159090909092e-02f+mul(z,1.7352764423076924e-02f+mul(z,1.3964843750000001e-02f+mul(z,1.1551800896139705e-02f+mul(z,9.7616095291940784e-03f+mul(z,8.3903358096168151e-03f+mul(z,7.3125258735988454e-03f))))))))))));
+    return halfAngle?mul(2.f,t):1.5707963267948966f-t;
+}
+NO float angular99(float c){
+    if(c<1.e-6f)return (1.5707963267948966f-.6666666666666667f)-c;
+    float s=root(mx(0.f,1.f-sq(c)));
+    return mul(s,angle99(c)-.6666666666666667f-mul(s,c))+
+        mul(mul(.6666666666666667f,ratio(s,c)),1.f-mul(sq(s),s));
+}
+DK float compensation99(float value,float e,float f){
+    float c=mn(1.f,mx(0.f,value));
+    return ratio(mul(mul(.31830988618379067f,sq(c)),f),1.f-mul(c,1.f-e));
+}
+NO V roughEval99(float sigma,V color,V n,V v,V l){
+    float nl=mx(0.f,kg_dot(n,l)),nv=mx(0.f,kg_dot(n,v));
+    float t=kg_dot(l,v)-mul(nl,nv);
+    if(t>0.f)t=ratio(t,mx(nl,nv)+1.1754943508222875e-38f);
+    float a=ratio(1.f,3.141592653589793f+mul(sigma,1.5707963267948966f-.6666666666666667f));
+    float b=mul(sigma,a),api=mul(a,3.141592653589793f);
+    float meanE=api+mul(0.22772853076457977f,b);
+    float f=ratio(meanE,1.f-meanE);
+    V extra;
+    extra.x=compensation99(color.x,meanE,f);
+    extra.y=compensation99(color.y,meanE,f);
+    extra.z=compensation99(color.z,meanE,f);
+    V multi=scale(extra,1.f-(api+mul(b,angular99(nv))));
+    V response=add(splat(a+mul(b,t)),scale(multi,1.f-(api+mul(b,angular99(nl)))));
+    return scale(response,nl);
+}
+NO int flatClosure(Arena a,Hit h,out V color,out float sigma){
+    color=splat(0.f);sigma=0.f;
+    int index=h.hit!=0?int(bits(kg(a,int(src[30])+h.prim))&0x003fffffu):int(bits(kg(a,397))&0x003fffffu);
+    if(index>=int(bits(kg(a,49)))||index>=int(bits(kg(a,48))))return -1;
+    int pc=idx(a,41,4*index+1),end=idx(a,41,4*index+2);
+    if(pc<=0||end<=pc||end>int(bits(kg(a,48))))return -1;
+    if(end>0x1fffffff||idx(a,41,index*4)!=1)return -1;
+    int op=idx(a,41,pc*4);if(op==0)return 0;
+    // Only a terminal directly visible to a path can finish before setup.
+    // Non-terminal surface programs run once at stage 3, after the hit exists.
+    if(op==5&&end-pc==3&&idx(a,41,4*pc+4)==(h.hit!=0?3:4)&&
+       idx(a,41,4*pc+5)==255&&idx(a,41,4*pc+8)==0){
+        color=fetch(a,int(src[56])+4*pc+1);return 0;
+    }
+    return h.hit==1?1:-1;
+}
+// Adapted from Cycles light/distant.h, sample/mapping.h and
+// integrator/shade_background.h. Copyright Blender Foundation, Apache-2.0.
+// KernelLight is 28 32-bit words. The distant-light union starts at word 12.
+NO V distantSample228(V axis,float span,V randoms){
+    if(!(span>0.f))return scale(axis,-1.f);
+    V disk=diskSample(randoms),tx=splat(0.f),ty=splat(0.f);
+    float r2=sq(disk.x)+sq(disk.y);
+    float radial=root(mx(0.f,mul(span,2.f-mul(span,r2))));
+    disk.x=mul(disk.x,radial);disk.y=mul(disk.y,radial);
+    disk.z=1.f-mul(r2,span);
+    basis(axis,tx,ty);
+    return scale(world(disk,tx,ty,axis),-1.f);
+}
+DK float power228(float chosen,float other){
+    if(!(chosen>0.f))return 0.f;
+    if(!(other>0.f))return 1.f;
+    if(chosen>1.e18f||other>1.e18f){
+        float m=mx(chosen,other);chosen=ratio(chosen,m);other=ratio(other,m);
+    }
+    return ratio(sq(chosen),sq(chosen)+sq(other));
+}
+NO V distantForward228(Arena a,V direction,V energy,float bsdf,int depth,V prev430,V N430,bool trans430){
+    V sum=splat(0.f);
+    int lights=int(bits(kg(a,38)));
+    if(lights<1||lights>64)return sum;
+    float pick=lights>1?kg(a,526):1.f;
+    for(int lamp=0;lamp<lights;lamp++){
+        int k=int(src[46])+28*lamp;
+        if(bits(kg(a,k))!=1u)continue;
+        U flag=bits(kg(a,k+4));
+        if((flag&0x10000000u)==0u||!(kg(a,k+12)>0.f))continue;
+        if(depth==0&&(flag&0x01000000u)!=0u)continue;
+        // Squared chord against the very same cone used for sampling.
+        V chord=add(direction,fetch(a,k+1));
+        if(kg_dot(chord,chord)>2.f*kg(a,k+13))continue;
+        if(depth>0&&bits(kg(a,518))!=0u){
+            a.transmission=trans430;
+            pick=directPDF(a,lamp,prev430,N430);
+        }
+        float mis=depth==0?1.f:power228(bsdf,mul(kg(a,k+15),pick));
+        V le=scale(fetch(a,k+7),kg(a,k+16));
+        sum=add(sum,filmAdd(a,scale(product(energy,le),mis),depth-1));
+    }
+    return sum;
+}
+// SPDX-License-Identifier: Apache-2.0
+// Derived from Blender Foundation Cycles 5.1.2, kernel/light/point.h,
+// kernel/sample/mapping.h, kernel/integrator/shade_light.h and util/math_intersect.h.
+DK float span238(float s){
+    return s>.0004f?1.f-root(mx(0.f,1.f-s)):mul(.5f,s);
+}
+DK float areaPdf238(float radius2,float t,float cosine){
+    if(!(cosine>0.f&&radius2>0.f))return 0.f;
+    return mul(ratio(1.f,mul(3.141592653589793f,radius2)),ratio(sq(t),cosine));
+}
+// Lamp area and radiance already include normalization from the actual LightManager.
+// dir, point and density are local to this path. No sampling tables on the CPU.
+NO bool localSample238(V center,float radius,bool sphere,V p,V normal,bool transmitting,V randoms,out V dir,out V point,out float density){
+    V delta=sub(center,p);
+    float d2=kg_dot(delta,delta),d=root(d2),r2=sq(radius);
+    if(!(r2>0.f))return false;
+    V axis=d>0.f?over(delta,d):normal;
+    V xy=diskSample(randoms),tx=splat(0.f),ty=splat(0.f);
+    float u2=sq(xy.x)+sq(xy.y);
+    if(!sphere){
+        if(!(d>0.f))return false;
+        basis(scale(axis,-1.f),tx,ty);
+        V shift=add(scale(tx,xy.x),scale(ty,xy.y));
+        point=add(center,scale(shift,radius));
+        V v=sub(point,p);float dist=root(kg_dot(v,v));
+        if(!(dist>0.f))return false;
+        dir=over(v,dist);
+        density=areaPdf238(r2,dist,kg_dot(axis,dir));
+        return density>0.f;
+    }
+    float cost;
+    if(d2>r2){
+        float span=span238(ratio(r2,d2));
+        if(!(span>0.f))return false;
+        cost=1.f-mul(u2,span);
+        float factor=root(mx(0.f,mul(span,2.f-mul(span,u2))));
+        xy.x=mul(xy.x,factor);xy.y=mul(xy.y,factor);xy.z=cost;
+        basis(axis,tx,ty);dir=world(xy,tx,ty,axis);
+        density=ratio(.15915494309189535f,span);
+    }else if(transmitting){
+        float z352=1.f-mul(2.f,randoms.x),rad352=root(mx(0.f,1.f-sq(z352)));
+        // util/projection.h polar_to_cartesian uses cosf/sinf rather than
+        // the reduced precision pair used for light tree bounds.
+        V circle352=apertureDirection91(mul(6.283185307179586f,randoms.y));
+        dir.x=mul(rad352,circle352.x);dir.y=mul(rad352,circle352.y);dir.z=z352;
+        density=.07957747154594767f;
+        cost=kg_dot(dir,axis);
+    }else{
+        // Inside a spherical lamp, reflection alone uses a cosine hemisphere.
+        xy.z=root(mx(0.f,1.f-u2));
+        basis(normal,tx,ty);dir=world(xy,tx,ty,normal);
+        density=mul(xy.z,.31830988618379067f);
+        cost=kg_dot(dir,axis);
+    }
+    float chord=root(mx(0.f,(r2-d2)+mul(d2,sq(cost))));
+    // On the central ray of an extremely small lamp r^2 can round away
+    // completely in r^2 - d^2. Recover the local chord from the sampled
+    // tangent coordinates. Keep the regular kernel's order elsewhere.
+    bool tiny238=d2>r2&&r2<=mul(1.1920928955078125e-7f,d2);
+    if(tiny238)chord=root(mx(0.f,r2-mul(d2,sq(xy.x)+sq(xy.y))));
+    float dist=mul(d,cost)+(d2>=r2?-chord:chord);
+    V localP=sub(add(p,scale(dir,dist)),center);
+    if(tiny238)localP=sub(scale(sub(scale(dir,cost),axis),d),scale(dir,chord));
+    if(!(kg_dot(localP,localP)>0.f))return false;
+    point=add(scale(norm(localP),radius),center);
+    return density>0.f;
+}
+NO bool localHit238(Ray ray238,V center,float radius,bool sphere,V normal,bool hadTransmission,float bound,out float hitT,out float density){
+    V delta=sub(center,ray238.p);
+    float d2=kg_dot(delta,delta),r2=sq(radius),along=kg_dot(delta,ray238.d);
+    if(!(r2>0.f))return false;
+    if(sphere){
+        if(d2>r2&&along<0.f)return false;
+        V perp=sub(delta,scale(ray238.d,along));
+        float q=kg_dot(perp,perp);
+        if(q>r2)return false;
+        float chord=root(r2-q);
+        hitT=along+(d2>=r2?-chord:chord);
+        if(!(hitT>ray238.tmin&&hitT<bound))return false;
+        if(d2>r2){
+            float span=span238(ratio(r2,d2));
+            if(!(span>0.f))return false;
+            density=ratio(.15915494309189535f,span);
+        }else density=hadTransmission?.07957747154594767f:mul(mx(0.f,kg_dot(normal,ray238.d)),.31830988618379067f);
+        return true;
+    }
+    if(!(d2>0.f&&along>0.f))return false;
+    V axis=norm(delta);
+    float c=kg_dot(axis,ray238.d),dp=kg_dot(delta,axis);
+    if(!(mul(c,dp)>0.f))return false;
+    hitT=ratio(dp,c);
+    if(!(hitT>ray238.tmin&&hitT<bound))return false;
+    V v=sub(add(ray238.p,scale(ray238.d,hitT)),center);
+    if(!(kg_dot(v,v)<r2))return false;
+    density=areaPdf238(r2,hitT,c);
+    return true;
+}
+NO float diskPDF400(Arena a,int k,V incoming,float distance400){
+    float cos400=-kg_dot(fetch(a,k+20),incoming);if(!(cos400>0.f))return 0.f;
+    float inv=ratio(1.2732395447351627f,mul(kg(a,k+15),kg(a,k+19)));
+    return mul(inv,ratio(sq(distance400),cos400));
+}
+NO V localForward238(Arena a,Ray beam,float limit,V normal,V flux,float originPdf,int depth,bool hadTransmission){
+    V sum=splat(0.f);
+    if(bits(kg(a,517))==0u)return sum;
+    int count238=int(bits(kg(a,38)));
+    if(count238<=0||count238>64)return sum;
+    float pick=count238>1?kg(a,526):1.f;
+    // Process lamps in the order in which the closest-intersection kernel
+    // and shade_light advance tmin. A light does not occlude the geometry.
+    for(int step238=0;step238<count238;step238++){
+        float best=limit,lp=0.f;int selected238=-1;
+        for(int j=0;j<count238;j++){
+            int k=int(src[46])+28*j;
+            U kind390=bits(kg(a,k));
+            if((kind390!=0u&&kind390!=3u)||!(kg(a,k+15)>0.f))continue;
+            U flags=bits(kg(a,k+4));
+            if(depth==0?(flags&0x01000000u)!=0u:(flags&0x10000000u)==0u)continue;
+            float at=0.f,pdf=0.f;
+            if(kind390==3u){
+                V c390=fetch(a,k+1),n390=fetch(a,k+20);
+                float den390=kg_dot(beam.d,n390);if(den390>=0.f)continue;
+                at=ratio(kg_dot(c390,n390)-kg_dot(beam.p,n390),den390);
+                if(!(at>beam.tmin&&at<best))continue;
+                V hit390=sub(add(beam.p,scale(beam.d,at)),c390);
+                float u400=kg_dot(hit390,over(fetch(a,k+12),kg(a,k+15)));
+                float v400=kg_dot(hit390,over(fetch(a,k+16),kg(a,k+19)));
+                bool disk400=kg(a,k+23)<0.f;
+                if(disk400?sq(u400)+sq(v400)>.25f:(abs32(u400)>.5f||abs32(v400)>.5f))continue;
+                pdf=depth==0?0.f:(disk400?diskPDF400(a,k,beam.d,at):rectanglePDF(a,j,beam.p));
+            }else if(!localHit238(beam,fetch(a,k+1),kg(a,k+15),bits(kg(a,k+20))!=0u,normal,hadTransmission,best,at,pdf))continue;
+            best=at;lp=pdf;selected238=k;
+        }
+        if(selected238<0)break;
+        if(depth>0&&bits(kg(a,518))!=0u){
+            a.transmission=hadTransmission;
+            pick=directPDF(a,(selected238-int(src[46]))/28,beam.p,normal);
+        }
+        float weight=depth==0?1.f:power228(originPdf,mul(lp,pick));
+        float emitted390=bits(kg(a,selected238))==3u?mul(.31830988618379067f,abs32(kg(a,selected238+23))):kg(a,selected238+16);
+        V le=scale(fetch(a,selected238+7),emitted390);
+        sum=add(sum,filmAdd(a,scale(product(flux,le),weight),depth-1));
+        beam.tmin=asf(bits(best)+1u);
+    }
+    return sum;
+}
+
+NO int choose368(Surface368 bank,float z){
+    float total=0.f;
+    for(int j=0;j<bank.count;++j)total+=read368(bank,j).sw;
+    float stop=mul(z,total),prefix368=0.f;
+    for(int j=0;j<bank.count;++j){
+        prefix368+=read368(bank,j).sw;
+        if(stop<prefix368)return j;
+    }
+    return 0;
+}
+// Sum the BSDFs and average their sampling densities. The selected
+// sample uses the hemisphere sampler's exact cosine; the rest use dot.
+// A zero contribution on the opposite side still counts in the denominator.
+NO V eval368(Surface368 bank,Shade sd,V wi,V wo,bool correct,int picked,float sampledPdf,out float density){
+    V value368=splat(0.f);
+    float sumPdf=0.f,sumWeight=0.f;
+    for(int pass368=(picked<0?0:-1);pass368<bank.count;++pass368){
+        if(pass368==picked)continue;
+        bool chosen=pass368<0;
+        Part368 piece=read368(bank,chosen?picked:pass368);
+        sumWeight+=piece.sw;
+        float cosine=kg_dot(piece.n,wo);
+        if(piece.sigma<0.f)cosine=-cosine;
+        float p=chosen?sampledPdf:mul(mx(0.f,cosine),.31830988618379067f);
+        if(!(p>0.f))continue;
+        // In bsdf_sample the LABEL_TRANSMIT branch bypasses bump
+        // shadowing. All unsampled closures are evaluated with it.
+        float shadow=chosen&&piece.sigma<0.f?1.f:diffuseShadow(sd.n,piece.n,wo,!chosen,true,correct);
+        if(!(shadow>0.f))continue;
+        V evalRGB=splat(p);
+        if(piece.sigma>0.f)evalRGB=roughEval99(piece.sigma,piece.albedo,piece.n,wi,wo);
+        value368=add(value368,product(scale(evalRGB,shadow),piece.tint));
+        sumPdf+=mul(p,piece.sw);
+    }
+    density=sumWeight>0.f?ratio(sumPdf,sumWeight):0.f;
+    return value368;
+}
+NO bool prepare400(Arena a,Shade sd,Part368 one,V wi,float minpdf,int depth,out Attributes z,out Layers p){
+    p=Layers(Lobe[6](Lobe(0,0.,V(0.,0.,0.)),Lobe(0,0.,V(0.,0.,0.)),Lobe(0,0.,V(0.,0.,0.)),Lobe(0,0.,V(0.,0.,0.)),Lobe(0,0.,V(0.,0.,0.)),Lobe(0,0.,V(0.,0.,0.))),0,V(0.,0.,0.),V(0.,0.,0.),0.,V(0.,0.,0.),0,V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),0.,0.,0.,0.,0.,V(0.,0.,0.),V(0.,0.,0.),0,0);
+    z.base=one.albedo;z.rough=one.tint.x;z.n=one.n;z.metal=one.tint.z;z.ior=one.tint.y;
+    z.alpha=1.f;z.sheen=0.f;z.shader=sd.shader;z.coat=0.f;z.coatR=.03f;z.mixW=1.f;
+    z.cn=one.n;z.emit=splat(0.f);z.trans=splat(0.f);z.tn=one.n;z.tangent=splat(0.f);z.anis=0.f;
+    if(!layers(a,z,sd,wi,p))return false;
+    if(depth>0){
+        float blurpdf=mul(kg(a,543),minpdf);
+        if(blurpdf<1.f){float blur=.5f*root(1.f-blurpdf);p.alpha=mx(p.alpha,blur);p.ay=mx(p.ay,blur);}
+    }
+    return true;
+}
+NO int flatPoint(Arena a,Ray r,Hit h,Shade sd,int depth,V filterColor,Surface368 bank,bool is400,Attributes params400,Layers bs400,int currentSample,out V energy,out Ray sh){
+    // DUO_POINTSET. Upper bound in the typed Cycles light_distribution.
+    // A negative primitive number encodes the bitwise complement of the light index.
+    int lights=int(bits(kg(a,38)));
+    if(lights==0)return 0;
+    if(lights<0||lights>64)return -1;
+    V light427=sequence427(a,U(currentSample),U(depth+1)*16u+1u,3);
+    int selected=0;
+    float selection=1.f;
+    if(bits(kg(a,518))!=0u){
+        a.transmission=bank.hasT;
+        selected=selectLamp(a,sd.p,sd.n,light427.z,selection);
+        if(selected<0||!(selection>0.f))return 0;
+        if(selected>=lights)return -1;
+    }else if(lights>1){
+        int distribution=int(src[45]);
+        if(distribution<=0||int(bits(kg(a,37)))!=lights+1||int(bits(kg(a,524)))!=lights)return -1;
+        float u=light427.z;
+        int lo=0,len=lights+1;
+        while(len>0){
+            int mid=lo+(len>>1);
+            if(u<kg(a,distribution+4*mid))len=len>>1;
+            else{len-=((len>>1)+1);lo=mid+1;}
+        }
+        int row=lo<1?0:lo>lights?lights-1:lo-1;
+        selected=int(~bits(kg(a,distribution+4*row+1)));
+        if(selected<0||selected>=lights)return -1;
+        selection=kg(a,526);
+        if(!(selection>0.f&&selection<=1.f))return -1;
+    }
+    int k=int(src[46])+28*selected;
+    if(k<=0)return -1;
+    U lightType=bits(kg(a,k));
+    bool distant=lightType==1u;
+    bool rect390=lightType==3u;
+    if(!distant&&!rect390&&lightType!=0u)return -1;
+    bool extended238=!distant&&kg(a,k+15)>0.f;
+    if(float(depth)>kg(a,k+6))return 0;
+    V center=fetch(a,k+1),delta=sub(center,sd.p);
+    V direction;float pdf;
+    if(distant){
+        direction=distantSample228(center,kg(a,k+13),light427);
+        pdf=kg(a,k+15);
+    }else if(rect390&&kg(a,k+23)<0.f){
+        if(kg_dot(delta,fetch(a,k+20))>0.f)return 0;
+        V uv400=diskSample(light427);
+        V ru=scale(fetch(a,k+12),kg(a,k+15)*.5f),rv=scale(fetch(a,k+16),kg(a,k+19)*.5f);
+        center=add(center,add(scale(ru,uv400.x),scale(rv,uv400.y)));
+        V to400=sub(center,sd.p);float len400=root(kg_dot(to400,to400));if(!(len400>0.f))return 0;
+        direction=over(to400,len400);pdf=diskPDF400(a,k,direction,len400);
+    }else if(rect390){
+        Lamp l390=Lamp(0,0,0,V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),0.,0.,0.,0.);
+        l390.selection=1.f;
+        if(!sampleRect390(a,sd,light427,l390,selected,true))return 0;
+        center=l390.p;direction=l390.d;pdf=l390.pdf;
+    }else if(extended238){
+        V target238;
+        if(!localSample238(center,kg(a,k+15),bits(kg(a,k+20))!=0u,sd.p,sd.n,bank.hasT,
+              light427,direction,target238,pdf))return 0;
+        center=target238;
+    }else{
+        float dist=root(kg_dot(delta,delta));if(!(dist>0.f))return 0;
+        direction=over(delta,dist);
+        pdf=ratio(sq(dist),abs32(kg_dot(direction,direction)));
+    }
+
+    if(!(pdf>0.f))return 0;
+    bool correct=(idx(a,42,8*sd.shader+4)&32768)!=0;
+    V tint=splat(1.f),factorRGB;
+    float pdf368=0.f;
+    if(is400){
+        Scatter event400=Scatter(V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),0);event400.wo=direction;
+        Transport tr400=contribute(a,bs400,params400,sd,scale(r.d,-1.f),event400,-1,0);
+        pdf368=tr400.pdf;factorRGB=tr400.color;
+        if(!(pdf368>0.f&&mean3(factorRGB)>0.f))return 0;
+    }else if(bank.count==1){
+        Part368 lone=read368(bank,0);
+        float cosine=kg_dot(lone.n,direction);
+        if(lone.sigma<0.f)cosine=-cosine;
+        if(!(cosine>0.f))return 0;
+        float shade=diffuseShadow(sd.n,lone.n,direction,true,true,correct);
+        if(!(shade>0.f))return 0;
+        pdf368=mul(.31830988618379067f,cosine);
+        factorRGB=splat(mul(pdf368,shade));
+        if(lone.sigma>0.f)factorRGB=scale(roughEval99(lone.sigma,lone.albedo,lone.n,scale(r.d,-1.f),direction),shade);
+        tint=lone.tint;
+    }else{
+        factorRGB=eval368(bank,sd,scale(r.d,-1.f),direction,correct,-1,0.f,pdf368);
+        if(!(pdf368>0.f))return 0;
+    }
+    float eval390=rect390?mul(.31830988618379067f,abs32(kg(a,k+23))):kg(a,k+16);
+    float factor=ratio(eval390,mul(pdf,selection));
+    V lit=scale(fetch(a,k+7),factor);
+    if((distant||extended238)&&(bits(kg(a,k+4))&0x10000000u)!=0u){
+        float mis=power228(mul(pdf,selection),pdf368);
+        lit=scale(over(scale(fetch(a,k+7),eval390),mul(pdf,selection)),mis);
+    }
+    V weight=product(lit,factorRGB);
+    float invThreshold=kg(a,527);
+    if(invThreshold>0.f){
+        V eval=product(product(tint,factorRGB),lit);
+        float probability=mul(mx(abs32(eval.x),mx(abs32(eval.y),abs32(eval.z))),invThreshold);
+        if(probability<1.f){
+            if(probability<=0.f||sequence427(a,U(currentSample),U(depth+1)*16u+2u,1).x>=probability)return 0;
+            weight=scale(weight,quotient(1.f,probability));
+        }
+    }
+    energy=filmAdd(a,product(filterColor,weight),depth);
+    bool skip=true;sh=r;sh.p=shadowStart(a,r,h,sd,direction,skip);sh.tmin=0.f;
+    if(distant){
+        sh.tmax=asf(0x7f7fffffu);sh.d=direction;
+        if(skip)sh.p=correction(a,sh,h,sd);
+        return skip?1:2;
+    }
+    delta=sub(center,sh.p);sh.tmax=root(kg_dot(delta,delta));
+    if(!(sh.tmax>0.f))return 0;
+    sh.d=over(delta,sh.tmax);if(skip)sh.p=correction(a,sh,h,sd);
+    return skip?1:2;
+}
+NO bool flatBounce(Arena a,Ray r,Hit h,Shade sd,Surface368 bank,out bool transmitting,V rnd,inout V throughput,out Ray b,out float outPdf){
+    int chosen368=bank.count==1?0:choose368(bank,rnd.z);
+    Part368 chosen=read368(bank,chosen368);
+    transmitting=chosen.sigma<0.f;
+    V closureN=chosen.n,albedo=chosen.albedo;
+    float sigma=chosen.sigma;
+    V disk=diskSample(rnd),tx=splat(0.f),ty=splat(0.f);
+    disk.z=root(mx(0.f,1.f-(sq(disk.x)+sq(disk.y))));
+    // Cycles SVM normalizes the closure normal even for an unlinked
+    // Normal socket. Preserve sd.N separately for bump_shadowing_term.
+    // Regenerate the frame on -N, as in bsdf_translucent_sample.
+    // Negating the outgoing diffuse vector would change the sample.
+    V axis352=transmitting?scale(closureN,-1.f):closureN;
+    basis(axis352,tx,ty);V w=world(disk,tx,ty,axis352);
+    bool correct=(idx(a,42,8*sd.shader+4)&32768)!=0;
+    float geom352=kg_dot(w,sd.ng);
+    if(!((transmitting?geom352<0.f:geom352>0.f)&&disk.z>0.f))return false;
+    float sampledPdf=mul(disk.z,.31830988618379067f);
+    if(bank.count>1){
+        V totalRGB=eval368(bank,sd,scale(r.d,-1.f),w,correct,chosen368,sampledPdf,outPdf);
+        if(!(outPdf>0.f))return false;
+        throughput=product(throughput,over(totalRGB,outPdf));
+    }else{
+        float shade=transmitting?1.f:diffuseShadow(sd.n,closureN,w,false,true,correct);
+        if(!(shade>0.f))return false;
+        if(sigma>0.f){
+            V weight=roughEval99(sigma,albedo,closureN,scale(r.d,-1.f),w);
+            throughput=product(throughput,over(scale(weight,shade),sampledPdf));
+        }else throughput=scale(throughput,shade);
+        outPdf=sampledPdf;
+    }
+    b=r;b.tmin=0.f;b.tmax=asf(0x7f7fffffu);b.p=sd.p;b.d=norm(w);
+    b.p=correction(a,b,h,sd);b.dP=r.dP+mul(h.t,r.dD);return true;
+}
+NO bool terminalEmission(Arena a,Hit h,out V radiance){
+    int index=h.hit!=0?int(bits(kg(a,int(src[30])+h.prim))&0x003fffffu):int(bits(kg(a,397))&0x003fffffu);
+    if(index>=int(bits(kg(a,49)))||index>=int(bits(kg(a,48))))return false;
+    int pc=idx(a,41,4*index+1);
+    int end=idx(a,41,4*index+2);
+    if(pc<=0||end<=pc||end>int(bits(kg(a,48))))return false;
+    int op=idx(a,41,pc*4);
+    radiance=splat(0.f);
+    if(op==0)return true;
+    if(op!=5||pc+2>=end)return false;
+    V w=fetch(a,int(src[56])+4*pc+1);
+    int closure=idx(a,41,4*pc+4);
+    if(closure!=(h.hit!=0?3:4)||idx(a,41,4*pc+5)!=255||idx(a,41,4*pc+8)!=0)return false;
+    radiance=filmAdd(a,w,-1);
+    return true;
+}
+DK V sky(Arena a){int shader=int(bits(kg(a,397))&0x003fffffu);return fetch(a,int(src[57])+8*shader);}
+DK void triple(inout Step r,int j,V v){r.f[j]=v.x;r.f[j+1]=v.y;r.f[j+2]=v.z;}
+// SPDX-License-Identifier: Apache-2.0
+// Separate pipeline entry points with a single, bounded per-path record.
+
+
+
+DK void finish(int status){
+    QSTATE.result[0]=float(status);QSTATE.result[9]=QSTATE.rgb.x;QSTATE.result[10]=QSTATE.rgb.y;QSTATE.result[11]=QSTATE.rgb.z;
+}
+DK void dispatchOne(int stage,int id){
+    float current=src[10]!=0u?pathData[id].reserved[3]:asf(src[0]);
+    int kg_sample=int(current),kg_layout=int(asf(src[6]));
+    int size=int(asf(src[7]));if(size==0)size=576;
+    if(id<0||id>=size||size<1||size>65536)return;
+        
+
+    if(stage!=0&&QSTATE.result[0]!=0.f)return;
+    Arena a=Arena(false,false,0,0,0,0,0,0,0,0u);a.sceneValid=src[66]==0x31474b48u;
+    // External XML currently has static orthographic cameras only.
+    if(bits(kg(a,68))>1u || (bits(kg(a,68))==1u && (bits(kg(a,75))!=0u||bits(kg(a,76))!=0u))){finish(-10);return;}
+    float imageW=kg(a,140),imageH=kg(a,141);
+    if(!(imageW>=1.f&&imageH>=1.f&&imageW<=16384.f&&imageH<=16384.f)){finish(-10);return;}
+    a.pitch=int(imageW);int fullHeight=int(imageH);
+    if(float(a.pitch)!=imageW||float(fullHeight)!=imageH){finish(-10);return;}
+    a.area=a.pitch*fullHeight;
+    a.coord=kg_layout;a.first=kg_layout==1?int(asf(src[5]))*a.pitch+int(asf(src[4])):kg_layout==2?int(asf(src[4])):int(src[80+3])*a.pitch+int(src[80+2]);
+    a.motion=int(src[29]);a.lightTable=int(src[58]);a.pattern=int(src[59]);
+    if(stage==0){
+        for(int k=0;k<12;k++)QSTATE.result[k]=0.f;
+        QSTATE.result[6]=-1.f;QSTATE.result[7]=-1.f;QSTATE.rgb=splat(0.f);
+        if(!a.sceneValid||!valid427(a)||(bits(kg(a,58))==0x4c414d42u&&(bits(kg(a,529))<1u||bits(kg(a,529))>13u))||kg_sample<0||kg_sample>=int(src[68])||float(kg_sample)!=current||src[80+6]!=1u||src[80+7]!=2448u||
+           !((kg_layout==0&&size==576&&int(src[82])<=a.pitch-32&&int(src[83])<=fullHeight-18)||(kg_layout==2&&a.first>=0&&a.first<=((a.area+575)/576)*576-size)||(kg_layout==1&&size==576&&int(asf(src[4]))>=0&&int(asf(src[4]))<=a.pitch-32&&int(asf(src[5]))>=0&&int(asf(src[5]))<=fullHeight-18))){finish(-10);return;}
+        QSTATE.r=ray(a,id,kg_sample);QSTATE.rng=a.rng;QSTATE.depth=0;QSTATE.pdf=0.f;QSTATE.previousN=splat(0.f);QSTATE.selfPrim=-1;QSTATE.selfObj=-1;
+        QSTATE.limit=0;QSTATE.scatterClass=0;QSTATE.flux=splat(1.f);QSTATE.minpdf=asf(0x7f7fffffu);return;
+    }
+    int depth=QSTATE.depth;U offset=U(depth+1)*16u;a.rng=QSTATE.rng;
+    Ray r=QSTATE.r;
+    if(stage==1){
+        Hit h=walkScene(a,r,QSTATE.selfObj,QSTATE.selfPrim,false);if(h.hit<0){finish(-2);return;}
+        QSTATE.h=h;return;
+    }
+    Hit h=QSTATE.h;
+
+    bool mattePath=bits(kg(a,58))==0x4c414d42u;
+    // All accepted surface closures here are opaque. The miss bit is set
+    // exactly once, after the camera intersection on the GPU.
+    bool clearWorld=stage==2&&depth==0&&bits(kg(a,399))==1u;
+    if(clearWorld)QSTATE.result[8]=h.hit==0?3.f:2.f;
+    if(mattePath&&stage==2){
+        QSTATE.rgb=add(QSTATE.rgb,localForward238(a,r,h.hit!=0?h.t:r.tmax,QSTATE.previousN,QSTATE.flux,QSTATE.pdf,depth,QSTATE.scatterClass!=0));
+        V material;float sigma;int eventType=flatClosure(a,h,material,sigma);
+        if(eventType<0){finish(-85);return;}
+        if(eventType==0){
+            if(h.hit==0)QSTATE.rgb=add(QSTATE.rgb,distantForward228(a,r.d,QSTATE.flux,QSTATE.pdf,depth,r.p,QSTATE.previousN,QSTATE.scatterClass!=0));
+            if(clearWorld&&h.hit==0){finish(1);return;}
+            QSTATE.rgb=add(QSTATE.rgb,filmAdd(a,product(QSTATE.flux,material),depth-1));finish(1);return;}
+        if(depth>=int(bits(kg(a,529)))||
+           int(QSTATE.result[2])>=int(bits(kg(a,530)))||
+           int(QSTATE.result[3])>=int(bits(kg(a,531)))||
+           int(QSTATE.result[4])>=int(bits(kg(a,532)))){finish(1);return;}
+        V power=QSTATE.flux;
+        if(depth>int(bits(kg(a,528)))){
+            float chance=mn(1.f,root(mx(abs32(power.x),mx(abs32(power.y),abs32(power.z)))));
+            if(chance<=0.f||sequence427(a,U(kg_sample),offset,1).x>=chance){finish(1);return;}
+            power=scale(power,ratio(1.f,chance));
+        }
+        QSTATE.flux=power;
+        return;
+    }
+    if(stage==2){
+        if(bits(kg(a,58))==0x53544154u){
+            V c;if(!terminalEmission(a,h,c)){finish(-82);return;}
+            QSTATE.rgb=(clearWorld&&h.hit==0)?splat(0.f):c;finish(1);return;
+        }
+        a.transmission=depth>0&&QSTATE.z.mixW<1.f;
+        if(depth>0){
+            int first,count;V lamps=forwardLights(a,r,QSTATE.previousN,h.hit!=0?h.t:r.tmax,QSTATE.flux,QSTATE.pdf,QSTATE.scatterClass!=0,first,count,depth-1);
+            QSTATE.rgb=add(QSTATE.rgb,lamps);QSTATE.result[5]+=float(count);
+        }
+        if(depth>=8){finish(-6);return;}
+        if(h.hit==0){QSTATE.rgb=add(QSTATE.rgb,filmAdd(a,product(QSTATE.flux,sky(a)),depth-1));finish(1);return;}
+        bool terminate=QSTATE.limit!=0;
+        float probability=1.f;
+        if(depth>int(bits(kg(a,528)))){
+            V w=QSTATE.flux;probability=mn(1.f,root(mx(abs32(w.x),mx(abs32(w.y),abs32(w.z)))));
+            if(probability<=0.f||(probability<1.f&&sequence427(a,U(kg_sample),offset,1).x>=probability))terminate=true;
+        }
+        if(terminate){
+            int shader=int(bits(kg(a,int(src[30])+h.prim))&0x003fffffu);
+            if((idx(a,42,8*shader+4)&0x20000000)==0){finish(1);return;}
+        }
+        QSTATE.survival=terminate?0.f:probability;return;
+    }
+    if(stage==3){
+        Shade face=setup(a,r,h);if(face.shader<0){finish(-11);return;}
+        if(mattePath){
+            Surface368 bank;
+            if(!execute117(a,r,h,face,bank)){finish(-85);return;}
+            if(bank.count==0){finish(1);return;}
+            // MIS_HAD_TRANSMISSION describes the entire previous surface.
+            // Only the sampled event advances a path's bounce counters.
+            QSTATE.scatterClass=bank.hasT?1:0;
+            Part368 one400=read368(bank,0);
+            if(one400.sigma==-2.f){
+                Attributes z400;Layers p400;
+                if(!prepare400(a,face,one400,scale(r.d,-1.f),QSTATE.minpdf,depth,z400,p400)){finish(-85);return;}
+                if(p400.count==0){finish(1);return;}
+                QSTATE.z=z400;QSTATE.layersOut=p400;
+            }else{
+                QSTATE.z.shader=bank.count;
+                if(bank.count==1)QSTATE.flux=product(QSTATE.flux,one400.tint);
+            }
+        }
+        QSTATE.sd=face;return;
+    }
+    Shade sd=QSTATE.sd;
+
+    if(mattePath&&stage!=7){
+        bool is400=QSTATE.nodes[3]==-2.f;
+        Surface368 bank=Surface368(is400?1:QSTATE.z.shader,QSTATE.scatterClass!=0);
+        bool transmitted368=false;
+        if(stage==6){
+            Ray sh;V term;int test=flatPoint(a,r,h,sd,depth,QSTATE.flux,bank,is400,QSTATE.z,QSTATE.layersOut,kg_sample,term,sh);
+            if(test<0){finish(-87);return;}
+            QSTATE.pending=test;
+            if(test!=0){QSTATE.shadowRay=sh;QSTATE.direct=term;}
+        }
+        if(stage==8){
+            Ray b;
+            V rnd400=randomAt(a,id,kg_sample,offset+3u);
+            int eventClass400=2;
+            if(is400){
+                Layers p400=QSTATE.layersOut;
+                V wi400=scale(r.d,-1.f);
+                int j=chooseLobe(p400,rnd400);
+                Scatter ev=scatter(p400,j,wi400,sd.ng,rnd400);if(ev.valid==0){finish(1);return;}
+                Transport v=contribute(a,p400,QSTATE.z,sd,wi400,ev,j,0);
+                if(!(v.pdf>0.f&&mean3(v.color)>0.f)){finish(1);return;}
+                b=continuation(a,r,h,sd,ev,v);QSTATE.flux=product(QSTATE.flux,v.weight);QSTATE.pdf=v.pdf;
+                if(p400.items[j].type==12)eventClass400=3;
+            }else{
+                if(!flatBounce(a,r,h,sd,bank,transmitted368,rnd400,QSTATE.flux,b,QSTATE.pdf)){finish(1);return;}
+                if(transmitted368)eventClass400=4;
+            }
+            QSTATE.minpdf=mn(QSTATE.minpdf,QSTATE.pdf);
+            QSTATE.r=b;QSTATE.selfObj=h.obj;QSTATE.selfPrim=h.prim;QSTATE.previousN=sd.n;
+            QSTATE.depth=depth+1;QSTATE.result[eventClass400]+=1.f;
+            if(depth>=int(bits(kg(a,529)))||depth>=13)finish(-89);
+        }
+        return;
+    }
+    if(stage==4){
+        Attributes mat=evaluate(a,r,h,sd);QSTATE.result[6]=float(mat.shader);if(depth==0)QSTATE.result[7]=float(mat.shader);
+        if(mat.shader<0){finish(-12);return;}QSTATE.z=mat;QSTATE.result[1]+=1.f;return;
+    }
+    Attributes z=QSTATE.z;V wi=scale(r.d,-1.f);a.transmission=z.mixW<1.f;
+    if(stage==5){
+        Layers p=Layers(Lobe[6](Lobe(0,0.,V(0.,0.,0.)),Lobe(0,0.,V(0.,0.,0.)),Lobe(0,0.,V(0.,0.,0.)),Lobe(0,0.,V(0.,0.,0.)),Lobe(0,0.,V(0.,0.,0.)),Lobe(0,0.,V(0.,0.,0.))),0,V(0.,0.,0.),V(0.,0.,0.),0.,V(0.,0.,0.),0,V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),0.,0.,0.,0.,0.,V(0.,0.,0.),V(0.,0.,0.),0,0);if(!layers(a,z,sd,wi,p)){finish(-3);return;}
+        QSTATE.rgb=add(QSTATE.rgb,filmAdd(a,product(QSTATE.flux,p.emit),depth-1));
+        if(QSTATE.survival==0.f){finish(1);return;}
+        QSTATE.flux=scale(QSTATE.flux,ratio(1.f,QSTATE.survival));
+        if(depth>0){float blurpdf=mul(kg(a,543),QSTATE.minpdf);if(blurpdf<1.f){float blur=.5f*root(1.f-blurpdf);p.alpha=mx(p.alpha,blur);p.ay=mx(p.ay,blur);p.ca=mx(p.ca,blur);}}
+        QSTATE.layersOut=p;return;
+    }
+    if(stage==7){
+        if(QSTATE.pending==0)return;
+        Ray sh=QSTATE.shadowRay;bool skip=QSTATE.pending==1;Hit blocker=walkScene(a,sh,skip?h.obj:-1,skip?h.prim:-1,true);
+        if(blocker.hit<0){finish(-4);return;}
+        if(blocker.hit==0)QSTATE.rgb=add(QSTATE.rgb,QSTATE.direct);return;
+    }
+    Layers p=QSTATE.layersOut;
+    if(stage==6){
+        QSTATE.pending=0;Lamp l=Lamp(0,0,0,V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),0.,0.,0.,0.);if(!sampleLamp(a,sd,randomAt(a,id,kg_sample,offset+1u),l))return;
+        Scatter s=Scatter(V(0.,0.,0.),V(0.,0.,0.),V(0.,0.,0.),0);s.wo=l.d;
+        Transport v=contribute(a,p,z,sd,wi,s,-1,idx(a,32,28*l.id+4));
+        float mis=ratio(sq(l.pdf),sq(l.pdf)+sq(v.pdf));
+        V e=product(v.color,scale(over(scale(l.strength,l.fac),l.pdf),mis));if(!(mean3(e)>0.f))return;
+        bool skip=true;Ray sh=r;sh.p=shadowStart(a,r,h,sd,l.d,skip);sh.tmin=0.f;V delta=sub(l.p,sh.p);sh.tmax=root(kg_dot(delta,delta));sh.d=over(delta,sh.tmax);
+        if(skip)sh.p=correction(a,sh,h,sd);QSTATE.shadowRay=sh;QSTATE.direct=filmAdd(a,product(QSTATE.flux,e),depth);QSTATE.pending=skip?1:2;return;
+    }
+    if(stage==8){
+        V rnd=randomAt(a,id,kg_sample,offset+3u);int j=chooseLobe(p,rnd);Scatter s=scatter(p,j,wi,sd.ng,rnd);
+        if(s.valid==0){finish(1);return;}
+        Transport v=contribute(a,p,z,sd,wi,s,j,0);if(!(v.pdf>0.f)||!(mean3(v.color)>0.f)){finish(1);return;}
+        QSTATE.r=continuation(a,r,h,sd,s,v);QSTATE.flux=product(QSTATE.flux,v.weight);QSTATE.minpdf=mn(QSTATE.minpdf,v.pdf);
+        QSTATE.selfObj=h.obj;QSTATE.selfPrim=h.prim;QSTATE.previousN=sd.n;QSTATE.pdf=v.pdf;
+        int type=p.items[j].type;QSTATE.scatterClass=type==12?1:0;QSTATE.result[type==12?3:(type==9?4:2)]+=1.f;
+        QSTATE.depth=depth+1;QSTATE.result[8]=float(depth+1);
+        QSTATE.limit=(depth+1>=int(bits(kg(a,529)))||int(QSTATE.result[2])>=int(bits(kg(a,530)))||int(QSTATE.result[3])>=int(bits(kg(a,531)))||int(QSTATE.result[4])>=int(bits(kg(a,532))))?1:0;
+        if(depth==7)finish(-6);return;
+    }
+    finish(-20);
+}
+
+
+
+// Adapted from Cycles kernel/film/adaptive_sampling.h (Blender Foundation).
+// 0..2 combined, 3 sample count, 4..6 average, 7..9 class A, 10 raw convergence,
+// 11 previous filtered mask, 12 completion token, 13 latest filtered mask.
+// The next launch's camera stage reads the stable raw mask from stage 8.
+// A horizontal and vertical one-pixel dilation equals this clamped 3x3 test.
+bool filtered(uint id){
+    int x=int(id%32u),y=int(id/32u);
+    int pad=int(src[67])+80;
+    for(int dy=y;dy<=y+2;dy++)
+        for(int dx=x;dx<=x+2;dx++)
+            if(asf(src[pad+dy*34+dx])==0.f)return false;
+    return true;
+}
+void main(){
+    uint id=gl_GlobalInvocationID.x;
+    if(id>=uint(asf(src[7])))return;
+    #define FILM pathData[id].reserved
+    int stepID=int(asf(src[0]));
+    bool adapt=src[10]!=0u;
+#if KG_STAGE == 0
+    if(adapt||stepID==int(asf(src[9])))for(int j=0;j<14;j++)FILM[j]=0.f;
+    if(adapt&&stepID>0){
+        int k=int(src[67])+80+680+12*int(id);
+        for(int i=0;i<3;i++){
+            FILM[i]=asf(src[k+1+i]);FILM[7+i]=asf(src[k+4+i]);
+            FILM[4+i]=asf(src[k+9+i]);
+            QSTATE.result[9+i]=FILM[4+i];
+        }
+        FILM[3]=asf(src[k+7]);FILM[10]=asf(src[k+8]);
+        if(stepID>=32&&FILM[10]!=0.f&&filtered(id)){
+            FILM[11]=1.f;
+            QSTATE.result[0]=1.f;
+            for(int j=1;j<9;j++)QSTATE.result[j]=0.f;
+        }
+    }
+#endif
+    if(adapt && FILM[11]!=0.f)return;
+    dispatchOne(KG_STAGE,int(id));
+#if KG_STAGE == 8
+    float token=float(stepID+1);
+    if(QSTATE.result[0]==1.f && FILM[12]!=token){
+        int j=int(FILM[3]);
+        bool a=(bitCount(uint(j)&0xaaaaaaaau)&1)!=0;
+        for(int i=0;i<3;i++){
+            float c=QSTATE.result[9+i];
+            FILM[i]+=c;
+            if(adapt && a)FILM[7+i]+=2.f*c;
+        }
+        if(!adapt && src[80+399]==1u)FILM[13]+=QSTATE.result[8];
+        FILM[3]+=1.f;FILM[12]=token;
+        if(adapt){
+            float u=quotient(1.f,FILM[3]);
+            for(int i=0;i<3;i++)FILM[4+i]=FILM[i]*u;
+            if(stepID>=31 && (stepID&15)==15){
+                float diff=(abs(FILM[0]-FILM[7])+abs(FILM[1]-FILM[8])+abs(FILM[2]-FILM[9]))*u;
+                float intensity=(FILM[0]+FILM[1]+FILM[2])*u;
+                float denom=intensity<1.f?root(intensity):intensity;
+                FILM[10]=(quotient(diff,.0001f+denom)<asf(src[11]))?1.f:0.f;
+            }
+        }else if(FILM[3]==asf(src[8])){
+            for(int i=0;i<3;i++)FILM[4+i]=FILM[i]/FILM[3];
+        }
+    }
+#endif
+}
