@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(std430, binding=0) readonly buffer Scene { vec4 data[]; };
+struct Pixel {
+    vec4 rgba;
+    uvec4 work;  // samples, box tests, triangle tests, diffuse evaluations
+    uvec4 rays;  // shadow, blocked, continuation, secondary hits
+};
+layout(std430, binding=1) buffer Film { Pixel pixels[]; };
+layout(push_constant) uniform Batch { uint first; uint count; } batch;
+const float PI = 3.14159265359;
+const float EPS = 0.00005;
+uvec4 work, rays;
+uint state;
+
+float random01() {
+    state = state * 747796405u + 2891336453u;
+    uint n = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return float(((n >> 22u) ^ n) >> 8) * (1.0 / 16777216.0);
+}
+
+bool box(vec3 o, vec3 inv, vec3 lo, vec3 hi, float nearT, float farT) {
+    vec3 a = (lo-o)*inv, b = (hi-o)*inv;
+    vec3 l = min(a,b), h = max(a,b);
+    return max(max(l.x,l.y),max(l.z,nearT)) <= min(min(h.x,h.y),min(h.z,farT));
+}
+
+#ifndef MC_REFERENCE_SHADOWS
+// A ray crossing a shared edge can round outside both Moller-Trumbore tests.
+// Recheck missed shadow candidates in ray space. Keep corresponding edge
+// products separate so reversing their order reverses the sign consistently.
+bool coversShadow(vec3 a, vec3 e1, vec3 e2, vec3 o, vec3 d) {
+    precise vec3 p = a-o, q = (a+e1)-o, r = (a+e2)-o;
+    vec3 mag = abs(d);
+    if (mag.x >= max(mag.y, mag.z)) {
+        p = p.yzx; q = q.yzx; r = r.yzx; d = d.yzx;
+    } else if (mag.y >= mag.z) {
+        p = p.zxy; q = q.zxy; r = r.zxy; d = d.zxy;
+    }
+    precise vec2 shear = d.xy/d.z;
+    precise vec2 x = p.xy-p.z*shear, y = q.xy-q.z*shear, z = r.xy-r.z*shear;
+    precise float u = y.x*z.y-y.y*z.x;
+    precise float v = z.x*x.y-z.y*x.x;
+    precise float w = x.x*y.y-x.y*y.x;
+    float lo = min(u,min(v,w)), hi = max(u,max(v,w));
+    return (lo >= 0.0 && hi > 0.0) || (hi <= 0.0 && lo < 0.0);
+}
+#endif
+
+// Depth-first, threaded BVH. An internal hit descends to the next node.
+// A miss skips to the first node beyond the entire subtree.
+int trace(vec3 o, vec3 d, float nearT, inout float farT, bool shadow, out vec3 normal) {
+    int nodes = 2*int(data[3].w)-1, best = -1;
+    vec3 inv = 1.0 / mix(vec3(1e-30),d,greaterThan(abs(d),vec3(1e-30)));
+    for (int i=0; i<nodes;) {
+        ++work.y;
+        vec4 lo = data[8+2*i], hi = data[9+2*i];
+        bool hit = box(o,inv,lo.xyz,hi.xyz,nearT,farT);
+        i = hit ? i+1 : int(lo.w);
+        if (!hit || hi.w < 0.0) continue;
+        ++work.z;
+        int t = 8+2*nodes+4*int(hi.w);
+        vec3 e1 = data[t+1].xyz, e2 = data[t+2].xyz;
+        vec3 p = cross(d,e2), s = o-data[t].xyz;
+        float det = dot(e1,p);
+        if (abs(det)<1e-12) continue;
+        float u = dot(s,p)/det;
+#ifdef MC_REFERENCE_SHADOWS
+        if (u<0.0 || u>1.0) continue;
+        vec3 q = cross(s,e1);
+        float v = dot(d,q)/det, dist = dot(e2,q)/det;
+        if (v<0.0 || u+v>1.0 || dist<=nearT || dist>=farT) continue;
+#else
+        if (!shadow && (u<0.0 || u>1.0)) continue;
+        vec3 q = cross(s,e1);
+        float v = dot(d,q)/det, dist = dot(e2,q)/det;
+        if (dist<=nearT || dist>=farT) continue;
+        if (u<0.0 || u>1.0 || v<0.0 || u+v>1.0) {
+            if (!shadow || !coversShadow(data[t].xyz,e1,e2,o,d)) continue;
+        }
+#endif
+        if (shadow) return t;
+        best = t;
+        farT = dist;
+        normal = normalize(cross(e1,e2))*sign(det);
+    }
+    return best;
+}
+
+vec3 cosineDirection(vec3 n) {
+    vec3 tangent = normalize(cross(abs(n.z)<.9 ? vec3(0,0,1) : vec3(0,1,0),n));
+    float r2 = random01();
+    float phi = 2.0*PI*random01();
+    return sqrt(r2)*(cos(phi)*tangent + sin(phi)*cross(n,tangent)) + sqrt(1.0-r2)*n;
+}
+
+vec3 path(vec2 uv) {
+    vec3 o = data[1].xyz;
+    vec3 v = data[2].xyz + uv.x*data[3].xyz + uv.y*data[4].xyz;
+    vec3 d = normalize(v);
+    float nearT = data[1].w*length(v), farT = data[2].w*length(v);
+    vec3 sum = vec3(0), beta = vec3(1);
+    for (int depth=0; depth<=int(data[0].w); ++depth) {
+        vec3 n;
+        int t = trace(o,d,nearT,farT,false,n);
+        if (t<0) return sum + beta*data[5].xyz;
+        ++work.w;
+        if (depth>0) ++rays.w;
+        vec3 pos = o+d*farT;
+        beta *= data[t+3].xyz; // Lambertian albedo after cosine-weighted sampling
+        vec3 delta = data[6].xyz-pos;
+        float r2 = dot(delta,delta);
+        vec3 l = delta*inversesqrt(max(1e-16,r2));
+        float cosine = dot(n,l);
+        o = pos + n*EPS;
+        if (cosine>0.0 && r2>1e-8) {
+            ++rays.x;
+            vec3 unused;
+            float limit = sqrt(r2)-EPS;
+            if (trace(o,l,EPS,limit,true,unused)>=0) ++rays.y;
+            else sum += beta*data[7].xyz*(cosine/(4.0*PI*PI*r2));
+        }
+        d = cosineDirection(n);
+        if (depth==int(data[0].w)) {
+            // Cycles still accounts for background illumination at the final
+            // diffuse vertex. Test sky visibility without shading a new hit.
+            ++rays.x;
+            vec3 unused;
+            float limit = 1e20;
+            if (trace(o,d,EPS,limit,true,unused)>=0) ++rays.y;
+            else sum += beta*data[5].xyz;
+            break;
+        }
+        ++rays.z;
+        nearT = EPS;
+        farT = 1e20;
+    }
+    return sum;
+}
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy, size = uvec2(data[0].xy);
+    if (any(greaterThanEqual(p,size))) return;
+    uint idx = p.y*size.x+p.x;
+    vec3 sum = vec3(0);
+    work = uvec4(0);
+    rays = uvec4(0);
+    if (batch.first != 0) {
+        sum = pixels[idx].rgba.xyz;
+        work = pixels[idx].work;
+        rays = pixels[idx].rays;
+    }
+    for (uint j=batch.first; j<batch.first+batch.count; ++j) {
+        state = idx ^ (j*0x9e3779b9u) ^ (uint(data[4].w)*0x85ebca6bu);
+        float x = random01();
+        float y = random01();
+        sum += path((vec2(p)+vec2(x,y))/vec2(size));
+        ++work.x;
+    }
+    if (work.x==uint(data[0].z)) sum /= float(work.x);
+    pixels[idx] = Pixel(vec4(sum,1.0),work,rays);
+}
